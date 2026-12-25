@@ -3,4 +3,8 @@
     <string name="traffic_channel_name">Connection traffic</string>
     <string name="traffic_channel_description">Live download and upload speed while connected</string>
     <string name="traffic_connected">Connected</string>
+    <string name="traffic_pause">Pause</string>
+    <string name="traffic_resume">Resume</string>
+    <string name="traffic_disconnect">Disconnect</string>
+    <string name="traffic_paused">Paused</string>
 </resources>
