@@ -90,6 +90,13 @@ jobs:
         echo "${KEYSTORE_B64}" | base64 --decode > release.keystore.jks
         echo "KEYSTORE_PATH=${PWD}/release.keystore.jks" >> "$GITHUB_ENV"
 
+    - name: Cache debug keystore for a stable signature
+      if: ${{ steps.cfg.outputs.needs_signing == 'false' }}
+      uses: actions/cache@v4
+      with:
+        path: ~/.android/debug.keystore
+        key: debug-keystore-v1
+
     - name: Restore stable debug keystore (optional)
       if: ${{ steps.cfg.outputs.needs_signing == 'false' }}
       shell: bash
