@@ -1,14 +1,16 @@
 name: Android build (signed AAB / debug APK)
-run-name: "Android • ${{ inputs.target }} • ${{ inputs.ref || github.ref_name }}"
+run-name: "Android • ${{ inputs.target || 'debug_apk' }} • ${{ inputs.ref || github.ref_name }}"
 
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
     inputs:
       target:
         description: "What to build"
         type: choice
         required: true
-        default: release_aab
+        default: debug_apk
         options:
         - release_aab
         - debug_apk
@@ -17,16 +19,20 @@ on:
         required: false
         default: "master"
 
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: "Build (${{ inputs.target }})"
+    name: "Build (${{ inputs.target || 'debug_apk' }})"
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout
       uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.ref }}
+        ref: ${{ inputs.ref || github.ref }}
         submodules: recursive
         fetch-depth: 0
 
@@ -51,7 +57,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        case "${{ inputs.target }}" in
+        case "${{ inputs.target || 'debug_apk' }}" in
           release_aab)
             echo "gradle_task=bundleRelease" >> "$GITHUB_OUTPUT"
             echo "kind=aab" >> "$GITHUB_OUTPUT"
@@ -65,7 +71,7 @@ jobs:
             echo "needs_signing=false" >> "$GITHUB_OUTPUT"
             ;;
           *)
-            echo "Unknown target: ${{ inputs.target }}" >&2
+            echo "Unknown target" >&2
             exit 1
             ;;
         esac
@@ -83,6 +89,21 @@ jobs:
         fi
         echo "${KEYSTORE_B64}" | base64 --decode > release.keystore.jks
         echo "KEYSTORE_PATH=${PWD}/release.keystore.jks" >> "$GITHUB_ENV"
+
+    - name: Restore stable debug keystore (optional)
+      if: ${{ steps.cfg.outputs.needs_signing == 'false' }}
+      shell: bash
+      env:
+        DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${DEBUG_KEYSTORE_B64}" ]]; then
+          mkdir -p "${HOME}/.android"
+          echo "${DEBUG_KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
+          echo "Stable debug keystore restored"
+        else
+          echo "No stable debug keystore secret; a fresh debug key will be generated"
+        fi
 
     - name: Build
       shell: bash
@@ -143,3 +164,4 @@ jobs:
         name: ${{ steps.cfg.outputs.artifact_name }}
         path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
         if-no-files-found: error
+        retention-days: 14
