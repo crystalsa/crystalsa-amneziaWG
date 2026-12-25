@@ -69,6 +69,20 @@
                 android:visibility="@{item.connectionStatus == ConnectionStatus.DISCONNECTED ? android.view.View.GONE : android.view.View.VISIBLE}"
                 tools:text="Подключено"
                 tools:textColor="@color/tunnel_status_connected" />
+
+            <TextView
+                android:id="@+id/tunnel_traffic"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="@{item.trafficText}"
+                android:textAppearance="?attr/textAppearanceBodySmall"
+                android:textColor="@color/tunnel_traffic"
+                android:visibility="@{item.state == State.UP &amp;&amp; !item.trafficText.isEmpty() ? android.view.View.VISIBLE : android.view.View.GONE}"
+                tools:text="↓ 1.24 MB/s (340 MB)   ↑ 320 KB/s (48 MB)"
+                tools:visibility="visible" />
         </LinearLayout>
 
         <org.amnezia.awg.widget.ToggleSwitch

@@ -5,15 +5,21 @@
 
 package org.amnezia.awg.backend;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.system.OsConstants;
 import android.util.Log;
 
 import org.amnezia.awg.backend.BackendException.Reason;
 import org.amnezia.awg.backend.Tunnel.State;
+import org.amnezia.awg.tunnel.R;
 import org.amnezia.awg.util.SharedLibraryLoader;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
@@ -24,6 +30,7 @@ import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.InetAddress;
+import java.util.Locale;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -52,6 +59,7 @@ public final class GoBackend implements Backend {
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
+    @Nullable private Thread trafficThread;
     @Nullable private StatusCallback statusCallback;
 
     /**
@@ -430,12 +438,14 @@ public final class GoBackend implements Backend {
             service.protect(awgGetSocketV6(currentTunnelHandle));
 
             launchStatusJob();
+            startTrafficNotification(service, tunnel);
         } else {
             if (currentTunnelHandle == -1) {
                 Log.w(TAG, "Tunnel already down");
                 return;
             }
             stopStatusJob();
+            stopTrafficNotification();
             int handleToClose = currentTunnelHandle;
             currentTunnel = null;
             currentTunnelHandle = -1;
@@ -447,6 +457,64 @@ public final class GoBackend implements Backend {
         }
 
         tunnel.onStateChange(state);
+    }
+
+
+    // Live traffic notification: download/upload rates with arrows, updated every second
+    // while a tunnel is up, like other VPN apps show in the notification shade.
+    private void startTrafficNotification(final VpnService service, final Tunnel tunnel) {
+        stopTrafficNotification();
+        trafficThread = new Thread(() -> {
+            long prevRx = -1;
+            long prevTx = -1;
+            long prevTime = SystemClock.elapsedRealtime();
+            while (!Thread.currentThread().isInterrupted()) {
+                if (currentTunnel != tunnel || currentTunnelHandle == -1)
+                    break;
+                final Statistics stats = getStatistics(tunnel);
+                final long rx = stats.totalRx();
+                final long tx = stats.totalTx();
+                final long now = SystemClock.elapsedRealtime();
+                final double seconds = Math.max(0.001, (now - prevTime) / 1000.0);
+                final long rxRate = prevRx < 0 ? 0 : Math.max(0, Math.round((rx - prevRx) / seconds));
+                final long txRate = prevTx < 0 ? 0 : Math.max(0, Math.round((tx - prevTx) / seconds));
+                prevRx = rx;
+                prevTx = tx;
+                prevTime = now;
+                service.showTrafficNotification(tunnel.getName(), rxRate, txRate, rx, tx);
+                try {
+                    Thread.sleep(1000);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }, "TrafficNotification");
+        trafficThread.start();
+    }
+
+    private void stopTrafficNotification() {
+        if (trafficThread != null) {
+            trafficThread.interrupt();
+            trafficThread = null;
+        }
+        try {
+            vpnService.get(0, TimeUnit.NANOSECONDS).cancelTrafficNotification();
+        } catch (final Exception ignored) { }
+    }
+
+    static String formatTrafficRate(final long bytesPerSecond) {
+        return formatTrafficBytes(bytesPerSecond) + "/s";
+    }
+
+    static String formatTrafficBytes(final long bytes) {
+        if (bytes < 1000)
+            return bytes + " B";
+        if (bytes < 1000 * 1000)
+            return String.format(Locale.US, "%.1f KB", bytes / 1000.0);
+        if (bytes < 1000 * 1000 * 1000)
+            return String.format(Locale.US, "%.2f MB", bytes / (1000.0 * 1000.0));
+        return String.format(Locale.US, "%.2f GB", bytes / (1000.0 * 1000.0 * 1000.0));
     }
 
     /**
@@ -492,6 +560,55 @@ public final class GoBackend implements Backend {
     public static class VpnService extends android.net.VpnService {
         @Nullable private GoBackend owner;
 
+
+        private static final int TRAFFIC_NOTIFICATION_ID = 1001;
+        private static final String TRAFFIC_CHANNEL_ID = "traffic";
+
+        void showTrafficNotification(final String tunnelName, final long rxRate, final long txRate,
+                                     final long rxTotal, final long txTotal) {
+            final NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null)
+                return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = manager.getNotificationChannel(TRAFFIC_CHANNEL_ID);
+                if (channel == null) {
+                    channel = new NotificationChannel(TRAFFIC_CHANNEL_ID,
+                            getString(R.string.traffic_channel_name), NotificationManager.IMPORTANCE_LOW);
+                    channel.setDescription(getString(R.string.traffic_channel_description));
+                    channel.setShowBadge(false);
+                    manager.createNotificationChannel(channel);
+                }
+            }
+            final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            PendingIntent contentIntent = null;
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                contentIntent = PendingIntent.getActivity(this, 0, launch,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
+                    : new Notification.Builder(this);
+            builder.setSmallIcon(R.drawable.ic_stat_traffic)
+                    .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_connected))
+                    .setContentText("\u2193 " + formatTrafficRate(rxRate) + "    \u2191 " + formatTrafficRate(txRate))
+                    .setSubText("\u2193 " + formatTrafficBytes(rxTotal) + "    \u2191 " + formatTrafficBytes(txTotal))
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setShowWhen(false)
+                    .setCategory(Notification.CATEGORY_SERVICE)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC);
+            if (contentIntent != null)
+                builder.setContentIntent(contentIntent);
+            manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
+        }
+
+        void cancelTrafficNotification() {
+            final NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null)
+                manager.cancel(TRAFFIC_NOTIFICATION_ID);
+        }
+
         public Builder getBuilder() {
             return new Builder();
         }
@@ -504,6 +621,7 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onDestroy() {
+            cancelTrafficNotification();
             if (owner != null) {
                 final Tunnel tunnel = owner.currentTunnel;
                 if (tunnel != null) {

@@ -11,6 +11,7 @@ import org.amnezia.awg.BR
 import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.databinding.Keyed
+import org.amnezia.awg.util.QuantityFormatter
 import org.amnezia.awg.util.applicationScope
 import org.amnezia.awg.config.Config
 import kotlinx.coroutines.Dispatchers
@@ -155,9 +156,37 @@ class ObservableTunnel internal constructor(
         }
     }
 
+    @get:Bindable
+    var trafficText: String = ""
+        private set
+
+    private var prevRx = -1L
+    private var prevTx = -1L
+    private var prevStatsTime = 0L
+
     fun onStatisticsChanged(statistics: Statistics?): Statistics? {
         this.statistics = statistics
         notifyPropertyChanged(BR.statistics)
+        if (statistics == null || state != Tunnel.State.UP) {
+            prevRx = -1L
+            prevTx = -1L
+            if (trafficText.isNotEmpty()) {
+                trafficText = ""
+                notifyPropertyChanged(BR.trafficText)
+            }
+        } else {
+            val rx = statistics.totalRx()
+            val tx = statistics.totalTx()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val seconds = if (prevStatsTime == 0L) 1.0 else maxOf(0.001, (now - prevStatsTime) / 1000.0)
+            val rxRate = if (prevRx < 0) 0L else maxOf(0L, Math.round((rx - prevRx) / seconds))
+            val txRate = if (prevTx < 0) 0L else maxOf(0L, Math.round((tx - prevTx) / seconds))
+            prevRx = rx
+            prevTx = tx
+            prevStatsTime = now
+            trafficText = QuantityFormatter.formatTraffic(rxRate, txRate, rx, tx)
+            notifyPropertyChanged(BR.trafficText)
+        }
         return statistics
     }
 

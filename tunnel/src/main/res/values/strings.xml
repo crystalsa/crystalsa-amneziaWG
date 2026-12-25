@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="traffic_channel_name">Connection traffic</string>
+    <string name="traffic_channel_description">Live download and upload speed while connected</string>
+    <string name="traffic_connected">Connected</string>
+</resources>

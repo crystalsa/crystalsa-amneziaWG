@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="traffic_channel_name">ترافیک اتصال</string>
+    <string name="traffic_channel_description">سرعت زنده دانلود و آپلود هنگام اتصال</string>
+    <string name="traffic_connected">متصل</string>
+</resources>

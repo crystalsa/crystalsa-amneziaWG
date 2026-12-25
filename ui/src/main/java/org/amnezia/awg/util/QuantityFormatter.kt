@@ -28,6 +28,26 @@ object QuantityFormatter {
         }
     }
 
+    fun formatRate(bytesPerSecond: Long): String {
+        val value = when {
+            bytesPerSecond < 1000 -> "$bytesPerSecond B"
+            bytesPerSecond < 1000 * 1000 -> String.format(java.util.Locale.US, "%.1f KB", bytesPerSecond / 1000.0)
+            bytesPerSecond < 1000 * 1000 * 1000 -> String.format(java.util.Locale.US, "%.2f MB", bytesPerSecond / (1000.0 * 1000.0))
+            else -> String.format(java.util.Locale.US, "%.2f GB", bytesPerSecond / (1000.0 * 1000.0 * 1000.0))
+        }
+        return "$value/s"
+    }
+
+    fun formatTraffic(rxRate: Long, txRate: Long, rxTotal: Long, txTotal: Long): String {
+        fun total(bytes: Long): String = when {
+            bytes < 1000 -> "$bytes B"
+            bytes < 1000 * 1000 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1000.0)
+            bytes < 1000 * 1000 * 1000 -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1000.0 * 1000.0))
+            else -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1000.0 * 1000.0 * 1000.0))
+        }
+        return "\u2193 ${formatRate(rxRate)} (${total(rxTotal)})   \u2191 ${formatRate(txRate)} (${total(txTotal)})"
+    }
+
     fun formatEpochAgo(epochMillis: Long): String {
         var span = (System.currentTimeMillis() - epochMillis) / 1000
 
