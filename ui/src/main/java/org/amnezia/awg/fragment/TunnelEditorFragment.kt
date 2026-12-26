@@ -79,6 +79,18 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
         binding?.apply {
             executePendingBindings()
             privateKeyTextLayout.setEndIconOnClickListener { config?.`interface`?.generateKeyPair() }
+            decoyPacketsButton.setOnClickListener {
+                DecoyPacketsSheet().show(childFragmentManager, "decoy_packets")
+            }
+            childFragmentManager.setFragmentResultListener(DecoyPacketsSheet.REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
+                config?.`interface`?.apply {
+                    specialJunkI1 = bundle.getString(DecoyPacketsSheet.RESULT_I1) ?: ""
+                    specialJunkI2 = bundle.getString(DecoyPacketsSheet.RESULT_I2) ?: ""
+                    specialJunkI3 = bundle.getString(DecoyPacketsSheet.RESULT_I3) ?: ""
+                    specialJunkI4 = bundle.getString(DecoyPacketsSheet.RESULT_I4) ?: ""
+                    specialJunkI5 = bundle.getString(DecoyPacketsSheet.RESULT_I5) ?: ""
+                }
+            }
         }
         return binding?.root
     }

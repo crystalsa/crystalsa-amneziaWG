@@ -237,4 +237,17 @@
     <string name="biometric_prompt_private_key_title">برای دیدن کلید خصوصی، هویت خود را تایید کنید</string>
     <string name="biometric_auth_error">شکست در تایید هویت</string>
     <string name="biometric_auth_error_reason">شکست در تایید هویت: %s</string>
+    <string name="decoy_packets_title">پکت‌های فریب I1 تا I5</string>
+    <string name="decoy_packets_subtitle">قالب آماده انتخاب کن یا ست تازه بساز</string>
+    <string name="decoy_family_stun">تماس تصویری</string>
+    <string name="decoy_family_random">تصادفی</string>
+    <string name="decoy_regenerate">ست تازه بساز</string>
+    <string name="decoy_apply">اعمال روی کانفیگ</string>
+    <string name="decoy_save_set">ذخیره این ست</string>
+    <string name="decoy_my_sets">ست‌های من</string>
+    <string name="decoy_set_saved">ست ذخیره شد</string>
+    <string name="decoy_no_saved_sets">هنوز ستی ذخیره نشده</string>
+    <string name="decoy_delete_all">حذف همه</string>
+    <string name="decoy_port_warning">⚠ قالب باید با پورت سرور بخونه؛ مثلاً DNS روی پورت ۵۳.</string>
+    <string name="decoy_open_button">پکت‌های فریب I1 تا I5: قالب آماده و ساخت خودکار</string>
 </resources>

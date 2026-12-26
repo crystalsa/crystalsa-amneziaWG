@@ -484,6 +484,17 @@
                                 android:text="@={config.interface.transportPacketMagicHeader}" />
                         </com.google.android.material.textfield.TextInputLayout>
 
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/decoy_packets_button"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_margin="4dp"
+                            android:text="@string/decoy_open_button"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@id/transport_packet_magic_header_layout" />
+
                         <com.google.android.material.textfield.TextInputLayout
                             android:id="@+id/special_junk_i1_layout"
                             android:layout_width="0dp"

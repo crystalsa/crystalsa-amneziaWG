@@ -272,4 +272,17 @@
     <string name="import_disclaimer">Ensure that you obtained the configuration file from a trusted source.\n\nOfficial Amnezia services are available only at <a href="https://amnezia.org">amnezia.org</a>\n</string>
     <string name="tunnel_status_connected">Connected</string>
     <string name="tunnel_status_connecting">Connecting…</string>
+    <string name="decoy_packets_title">Decoy packets I1–I5</string>
+    <string name="decoy_packets_subtitle">Pick a preset or generate a fresh set</string>
+    <string name="decoy_family_stun">Video call (STUN)</string>
+    <string name="decoy_family_random">Random</string>
+    <string name="decoy_regenerate">Generate fresh set</string>
+    <string name="decoy_apply">Apply to config</string>
+    <string name="decoy_save_set">Save this set</string>
+    <string name="decoy_my_sets">My sets</string>
+    <string name="decoy_set_saved">Set saved</string>
+    <string name="decoy_no_saved_sets">No saved sets yet</string>
+    <string name="decoy_delete_all">Delete all</string>
+    <string name="decoy_port_warning">⚠ The preset should match the server port; for example DNS belongs on port 53.</string>
+    <string name="decoy_open_button">Decoy packets I1–I5: presets and generator</string>
 </resources>
