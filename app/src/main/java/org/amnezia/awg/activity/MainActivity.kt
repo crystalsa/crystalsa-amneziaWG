@@ -99,6 +99,11 @@ class MainActivity : BaseActivity(), FragmentManager.OnBackStackChangedListener 
                 true
             }
 
+            R.id.menu_log -> {
+                startActivity(Intent(this, LogViewerActivity::class.java))
+                true
+            }
+
             else -> super.onOptionsItemSelected(item)
         }
     }

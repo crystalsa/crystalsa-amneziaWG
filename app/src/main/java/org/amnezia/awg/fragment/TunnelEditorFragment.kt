@@ -29,6 +29,7 @@ import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.databinding.TunnelEditorFragmentBinding
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.util.AdminKnobs
+import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.BiometricAuthenticator
 import org.amnezia.awg.util.ErrorMessages
 import org.amnezia.awg.viewmodel.ConfigProxy
@@ -49,6 +50,15 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
     private var pendingDecoyPackets: Array<String>? = null
 
     private fun applyDecoyPackets(packets: Array<String>) {
+        context?.let { ctx ->
+            AppLog.info(
+                AppLog.Category.EDITOR,
+                ctx.getString(
+                    R.string.log_event_decoy_applied,
+                    packets.count { it.isNotBlank() }
+                )
+            )
+        }
         binding?.config?.`interface`?.apply {
             specialJunkI1 = packets.getOrElse(0) { "" }
             specialJunkI2 = packets.getOrElse(1) { "" }
@@ -78,6 +88,10 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
             val error = ErrorMessages[throwable]
             val message = ctx.getString(R.string.config_save_error, savedTunnel.name, error)
             Log.e(TAG, message, throwable)
+            AppLog.error(
+                AppLog.Category.EDITOR,
+                ctx.getString(R.string.log_event_config_save_failed, savedTunnel.name, error)
+            )
             val binding = binding
             if (binding != null)
                 Snackbar.make(binding.mainContainer, message, Snackbar.LENGTH_LONG).show()

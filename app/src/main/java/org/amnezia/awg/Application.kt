@@ -22,6 +22,7 @@ import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.AwgQuickBackend
 import org.amnezia.awg.configStore.FileConfigStore
 import org.amnezia.awg.model.TunnelManager
+import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.NetworkState
 import org.amnezia.awg.util.NetworkType
 import org.amnezia.awg.util.RootShell
@@ -88,6 +89,26 @@ class Application : android.app.Application() {
     override fun onCreate() {
         Log.i(TAG, USER_AGENT)
         super.onCreate()
+        AppLog.init(applicationContext)
+        AppLog.info(
+            AppLog.Category.SYSTEM,
+            getString(R.string.log_event_app_started, BuildConfig.VERSION_NAME)
+        )
+        val previousCrashHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                AppLog.error(
+                    AppLog.Category.SYSTEM,
+                    getString(
+                        R.string.log_event_crash,
+                        throwable.javaClass.simpleName + ": " + (throwable.message ?: "")
+                    )
+                )
+                AppLog.flushSync()
+            } catch (_: Throwable) {
+            }
+            previousCrashHandler?.uncaughtException(thread, throwable)
+        }
         DynamicColors.applyToActivitiesIfAvailable(this)
         rootShell = RootShell(applicationContext)
         toolsInstaller = ToolsInstaller(applicationContext, rootShell)
@@ -164,8 +185,13 @@ class Application : android.app.Application() {
             networkReconnectJob?.cancel()
             networkReconnectJob = null
             Log.i(TAG, "Network lost, waiting for new connection...")
+            AppLog.warn(AppLog.Category.CONNECTION, getString(R.string.log_event_network_lost))
             return
         }
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            getString(R.string.log_event_network_changed, oldType.name, newType.name)
+        )
 
         networkReconnectJob?.cancel()
         networkReconnectJob = coroutineScope.launch {
@@ -190,12 +216,24 @@ class Application : android.app.Application() {
                         // instead of being ignored, and an already paused
                         // tunnel is not brought back up.
                         Log.d(TAG, "Reconnecting tunnel after network change: ${tunnel.name}")
+                        AppLog.info(
+                            AppLog.Category.CONNECTION,
+                            getString(R.string.log_event_reconnect_started, tunnel.name)
+                        )
                         val reconnected = tunnelManager.reconnectTunnelAfterNetworkChange(tunnel) {
                             networkState.getCurrentNetworkType() != NetworkType.NONE
                         }
                         if (reconnected) {
                             Log.i(TAG, "Successfully reconnected tunnel: ${tunnel.name}")
+                            AppLog.info(
+                                AppLog.Category.CONNECTION,
+                                getString(R.string.log_event_reconnect_success, tunnel.name)
+                            )
                         } else {
+                            AppLog.warn(
+                                AppLog.Category.CONNECTION,
+                                getString(R.string.log_event_reconnect_skipped, tunnel.name)
+                            )
                             Log.i(TAG, "Skipped reconnecting tunnel (paused, down, or network lost): ${tunnel.name}")
                             if (networkState.getCurrentNetworkType() == NetworkType.NONE) break
                         }
@@ -203,6 +241,14 @@ class Application : android.app.Application() {
                         throw e
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed to reconnect tunnel ${tunnel.name}", e)
+                        AppLog.error(
+                            AppLog.Category.CONNECTION,
+                            getString(
+                                R.string.log_event_reconnect_failed,
+                                tunnel.name,
+                                org.amnezia.awg.util.ErrorMessages[e]
+                            )
+                        )
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {

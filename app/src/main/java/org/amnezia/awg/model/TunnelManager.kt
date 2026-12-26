@@ -27,6 +27,7 @@ import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
+import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.ErrorMessages
 import org.amnezia.awg.util.UserKnobs
 import org.amnezia.awg.util.applicationScope
@@ -65,6 +66,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     // Handshake confirmed before the UI marked the tunnel UP (fast connect);
     // applied as soon as the UP transition is processed. Main-thread only.
     private var pendingConnectedStatus = false
+    // Last handshake status written to the log, to avoid duplicate lines.
+    private var lastLoggedConnected = false
     @Volatile
     private var haveLoaded = false
 
@@ -112,7 +115,9 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
         if (tunnelMap.containsKey(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
-        addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN)
+        addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN).also {
+            AppLog.info(AppLog.Category.TUNNEL, context.getString(R.string.log_event_tunnel_created, name))
+        }
     }
 
     suspend fun delete(tunnel: ObservableTunnel) = withContext(Dispatchers.Main.immediate) {
@@ -149,7 +154,19 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     Log.e(TAG, "Failed to clear backend state for deleted tunnel ${tunnel.name}", e)
                 }
                 saveState()
+                AppLog.info(
+                    AppLog.Category.TUNNEL,
+                    context.getString(R.string.log_event_tunnel_deleted, tunnel.name)
+                )
             } catch (e: Throwable) {
+                AppLog.error(
+                    AppLog.Category.TUNNEL,
+                    context.getString(
+                        R.string.log_event_tunnel_failed,
+                        tunnel.name,
+                        ErrorMessages[e]
+                    )
+                )
                 // Failure, put the tunnel back.
                 tunnelMap.add(tunnel)
                 if (wasLastUsed)
@@ -215,7 +232,36 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
             override fun isStatisticsUiActive(): Boolean = isTunnelListVisible.value
 
+            override fun onNotificationActionFailed(tunnelName: String, action: String, error: Throwable) {
+                AppLog.error(
+                    AppLog.Category.NOTIFICATION,
+                    context.getString(
+                        R.string.log_event_notification_failed,
+                        action,
+                        tunnelName,
+                        ErrorMessages[error]
+                    )
+                )
+            }
+
             override fun onTunnelStateChangedFromNotification(tunnel: Tunnel, newState: Tunnel.State) {
+                val paused = newState == Tunnel.State.DOWN &&
+                    (try {
+                        (runBlocking { getBackend() } as? GoBackend)?.isTunnelPaused(tunnel.name)
+                    } catch (_: Throwable) {
+                        null
+                    } == true)
+                AppLog.info(
+                    AppLog.Category.NOTIFICATION,
+                    context.getString(
+                        when {
+                            paused -> R.string.log_event_notification_paused
+                            newState == Tunnel.State.UP -> R.string.log_event_notification_up
+                            else -> R.string.log_event_notification_down
+                        },
+                        tunnel.name
+                    )
+                )
                 applicationScope.launch(Dispatchers.Main.immediate) {
                     if (newState == Tunnel.State.UP && tunnel is ObservableTunnel) {
                         lastUsedTunnel = tunnel
@@ -281,6 +327,27 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 val statusCallback = object : StatusCallback {
                     override fun onStatusChanged(connected: Boolean) {
                         applicationScope.launch(Dispatchers.Main) {
+                            val activeForLog = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
+                            if (activeForLog != null) {
+                                if (connected && !lastLoggedConnected) {
+                                    AppLog.info(
+                                        AppLog.Category.CONNECTION,
+                                        context.getString(
+                                            R.string.log_event_tunnel_connected,
+                                            activeForLog.name
+                                        )
+                                    )
+                                } else if (!connected && lastLoggedConnected) {
+                                    AppLog.warn(
+                                        AppLog.Category.CONNECTION,
+                                        context.getString(
+                                            R.string.log_event_tunnel_connection_lost,
+                                            activeForLog.name
+                                        )
+                                    )
+                                }
+                            }
+                            lastLoggedConnected = connected
                             // Find the currently active tunnel
                             val activeTunnel = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
                             if (activeTunnel != null) {
@@ -309,6 +376,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     private fun onTunnelsLoaded(present: Iterable<String>, running: Collection<String>) {
+        AppLog.info(
+            AppLog.Category.SYSTEM,
+            context.getString(R.string.log_event_tunnels_loaded, present.count())
+        )
         for (name in present)
             addToList(name, null, if (running.contains(name)) Tunnel.State.UP else Tunnel.State.DOWN)
         applicationScope.launch {
@@ -338,6 +409,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             return
         val previouslyRunning = UserKnobs.runningTunnels.first()
         if (previouslyRunning.isEmpty()) return
+        AppLog.info(AppLog.Category.SYSTEM, context.getString(R.string.log_event_restore))
         withContext(Dispatchers.IO) {
             try {
                 tunnelMap.filter { previouslyRunning.contains(it.name) }.map { async(Dispatchers.IO + SupervisorJob()) { setTunnelState(it, Tunnel.State.UP) } }
@@ -354,7 +426,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = withContext(Dispatchers.Main.immediate) {
         operationMutex.withLock {
-            tunnel.onConfigChanged(withContext(Dispatchers.IO) {
+            val savedConfig = tunnel.onConfigChanged(withContext(Dispatchers.IO) {
                 val backend = getBackend()
                 if (backend.getState(tunnel) == Tunnel.State.UP) {
                     backend.setState(tunnel, Tunnel.State.UP, config)
@@ -371,6 +443,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     saved
                 }
             })!!
+            AppLog.info(
+                AppLog.Category.EDITOR,
+                context.getString(R.string.log_event_tunnel_config_saved, tunnel.name)
+            )
+            savedConfig
         }
     }
 
@@ -408,8 +485,21 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             tunnelMap.add(tunnel)
             if (wasLastUsed)
                 lastUsedTunnel = tunnel
-            if (throwable != null)
+            if (throwable != null) {
+                AppLog.error(
+                    AppLog.Category.TUNNEL,
+                    context.getString(
+                        R.string.log_event_tunnel_failed,
+                        oldName,
+                        ErrorMessages[throwable]
+                    )
+                )
                 throw throwable
+            }
+            AppLog.info(
+                AppLog.Category.TUNNEL,
+                context.getString(R.string.log_event_tunnel_renamed, oldName, newName)
+            )
             newName!!
         }
     }
@@ -426,6 +516,14 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     // Caller must hold operationMutex.
     private suspend fun setTunnelStateLocked(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State {
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            context.getString(
+                if (state == Tunnel.State.UP) R.string.log_event_tunnel_up_request
+                else R.string.log_event_tunnel_down_request,
+                tunnel.name
+            )
+        )
         var newState = tunnel.state
         var throwable: Throwable? = null
         try {
@@ -443,8 +541,27 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             pendingConnectedStatus = false
         }
         saveState()
-        if (throwable != null)
+        if (throwable != null) {
+            AppLog.error(
+                AppLog.Category.CONNECTION,
+                context.getString(
+                    R.string.log_event_tunnel_failed,
+                    tunnel.name,
+                    ErrorMessages[throwable]
+                )
+            )
             throw throwable
+        }
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            context.getString(
+                if (newState == Tunnel.State.UP) R.string.log_event_tunnel_up
+                else R.string.log_event_tunnel_down,
+                tunnel.name
+            )
+        )
+        if (newState == Tunnel.State.DOWN)
+            lastLoggedConnected = false
         return newState
     }
 

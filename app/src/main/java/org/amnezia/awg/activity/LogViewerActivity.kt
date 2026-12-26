@@ -5,138 +5,102 @@
 
 package org.amnezia.awg.activity
 
+import android.content.ClipData
 import android.content.ClipDescription.compareMimeTypes
+import android.content.ClipboardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Intent
 import android.database.Cursor
 import android.database.MatrixCursor
-import android.graphics.Typeface.BOLD
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
-import android.text.Spannable
-import android.text.SpannableString
-import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
-import android.util.Log
 import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.collection.CircularArray
-import androidx.core.app.ShareCompat
+import androidx.core.content.getSystemService
 import androidx.core.content.res.ResourcesCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.DividerItemDecoration
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textview.MaterialTextView
-import org.amnezia.awg.BuildConfig
 import org.amnezia.awg.R
 import org.amnezia.awg.databinding.LogViewerActivityBinding
+import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.DownloadsFileSaver
 import org.amnezia.awg.util.ErrorMessages
-import org.amnezia.awg.util.resolveAttribute
-import org.amnezia.awg.crypto.KeyPair
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
 import java.io.FileOutputStream
-import java.io.IOException
-import java.io.InputStreamReader
-import java.nio.charset.StandardCharsets
-import java.text.DateFormat
-import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import java.util.regex.Matcher
-import java.util.regex.Pattern
 
+/**
+ * Clean in-app log page backed by [AppLog]: newest first, filterable by
+ * level, auto-refreshing while open, with copy/share/save/clear actions.
+ */
 class LogViewerActivity : AppCompatActivity() {
     private lateinit var binding: LogViewerActivityBinding
     private lateinit var logAdapter: LogEntryAdapter
-    private var logLines = CircularArray<LogLine>()
-    private var rawLogLines = CircularArray<String>()
-    private var recyclerView: RecyclerView? = null
     private var saveButton: MenuItem? = null
-    private val year by lazy {
-        val yearFormatter: DateFormat = SimpleDateFormat("yyyy", Locale.US)
-        yearFormatter.format(Date())
-    }
-
-    private val defaultColor by lazy { resolveAttribute(com.google.android.material.R.attr.colorOnSurface) }
-
-    private val debugColor by lazy { ResourcesCompat.getColor(resources, R.color.debug_tag_color, theme) }
-
-    private val errorColor by lazy { ResourcesCompat.getColor(resources, R.color.error_tag_color, theme) }
+    private var filter: AppLog.Level? = null
 
     private val infoColor by lazy { ResourcesCompat.getColor(resources, R.color.info_tag_color, theme) }
-
     private val warningColor by lazy { ResourcesCompat.getColor(resources, R.color.warning_tag_color, theme) }
+    private val errorColor by lazy { ResourcesCompat.getColor(resources, R.color.error_tag_color, theme) }
 
-    private var lastUri: Uri? = null
-    private val rawLogLock = Any()
-    @Volatile
-    private var logcatProcess: Process? = null
-
-    private fun revokeLastUri() {
-        lastUri?.let {
-            LOGS.remove(it.pathSegments.lastOrNull())
-            revokeUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            lastUri = null
-        }
+    private val logListener = AppLog.Listener {
+        // Entries may be added from any thread; refresh on the UI thread.
+        runOnUiThread { if (!isFinishing && !isDestroyed) refresh() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(applicationContext)
         binding = LogViewerActivityBinding.inflate(layoutInflater)
         setContentView(binding.root)
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
+        title = getString(R.string.log_viewer_title)
+
         logAdapter = LogEntryAdapter()
         binding.recyclerView.apply {
-            recyclerView = this
             layoutManager = LinearLayoutManager(context)
             adapter = logAdapter
-            addItemDecoration(DividerItemDecoration(context, LinearLayoutManager.VERTICAL))
         }
 
-        lifecycleScope.launch(Dispatchers.IO) { streamingLog() }
-        val revokeLastActivityResultLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            revokeLastUri()
-        }
-
-        binding.shareFab.setOnClickListener {
-            lifecycleScope.launch {
-                revokeLastUri()
-                val key = KeyPair().privateKey.toHex()
-                LOGS[key] = rawLogBytes()
-                lastUri = Uri.parse("content://${BuildConfig.APPLICATION_ID}.exported-log/$key")
-                val shareIntent = ShareCompat.IntentBuilder(this@LogViewerActivity)
-                    .setType("text/plain")
-                    .setSubject(getString(R.string.log_export_subject))
-                    .setStream(lastUri)
-                    .setChooserTitle(R.string.log_export_title)
-                    .createChooserIntent()
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                grantUriPermission("android", lastUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                revokeLastActivityResultLauncher.launch(shareIntent)
+        binding.logFilterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            filter = when (checkedIds.firstOrNull()) {
+                R.id.log_filter_errors -> AppLog.Level.ERROR
+                R.id.log_filter_warnings -> AppLog.Level.WARN
+                else -> null
             }
+            refresh()
         }
+        binding.logCopyButton.setOnClickListener { copyLog() }
+        binding.logShareButton.setOnClickListener { shareLog() }
+        binding.logClearButton.setOnClickListener { confirmClear() }
+
+        refresh()
     }
 
-    override fun onDestroy() {
-        logcatProcess?.destroy()
-        logcatProcess = null
-        revokeLastUri()
-        super.onDestroy()
+    override fun onStart() {
+        super.onStart()
+        AppLog.addListener(logListener)
+        refresh()
+    }
+
+    override fun onStop() {
+        AppLog.removeListener(logListener)
+        super.onStop()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -162,20 +126,51 @@ class LogViewerActivity : AppCompatActivity() {
         }
     }
 
-    private val downloadsFileSaver = DownloadsFileSaver(this)
-
-    private suspend fun rawLogBytes(): ByteArray {
-        val builder = StringBuilder()
-        withContext(Dispatchers.IO) {
-            synchronized(rawLogLock) {
-                for (i in 0 until rawLogLines.size()) {
-                    builder.append(rawLogLines[i])
-                    builder.append('\n')
-                }
-            }
-        }
-        return builder.toString().toByteArray(Charsets.UTF_8)
+    private fun filteredEntries(): List<AppLog.Entry> {
+        val all = AppLog.snapshot()
+        val selected = filter
+        val visible = if (selected == null) all else all.filter { it.level == selected }
+        return visible.asReversed()
     }
+
+    private fun refresh() {
+        val entries = filteredEntries()
+        logAdapter.submit(entries)
+        binding.logCount.text = getString(R.string.log_count, entries.size)
+        binding.logEmpty.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+        binding.recyclerView.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun exportText(): String = AppLog.exportText(
+        levelName = { levelName(it) },
+        categoryName = { categoryName(it) }
+    )
+
+    private fun copyLog() {
+        val clipboard = getSystemService<ClipboardManager>() ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.log_viewer_title), exportText()))
+        Snackbar.make(binding.root, R.string.log_copied, Snackbar.LENGTH_SHORT).show()
+    }
+
+    private fun shareLog() {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, getString(R.string.log_export_subject))
+            putExtra(Intent.EXTRA_TEXT, exportText())
+        }
+        startActivity(Intent.createChooser(intent, getString(R.string.log_export_title)))
+    }
+
+    private fun confirmClear() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.log_clear_confirm_title)
+            .setMessage(R.string.log_clear_confirm_message)
+            .setPositiveButton(R.string.log_clear) { _, _ -> AppLog.clear() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private val downloadsFileSaver = DownloadsFileSaver(this)
 
     private suspend fun saveLog() {
         var exception: Throwable? = null
@@ -185,8 +180,7 @@ class LogViewerActivity : AppCompatActivity() {
                 outputFile = downloadsFileSaver.save("amneziawg-log.txt", "text/plain", true)
                 val file = outputFile
                 if (file != null) {
-                    val bytes = rawLogBytes()
-                    file.outputStream.use { it.write(bytes) }
+                    file.outputStream.use { it.write(exportText().toByteArray(Charsets.UTF_8)) }
                 }
             } catch (e: Throwable) {
                 try {
@@ -199,139 +193,50 @@ class LogViewerActivity : AppCompatActivity() {
         if (outputFile == null && exception == null)
             return
         Snackbar.make(
-            findViewById(android.R.id.content),
+            binding.root,
             if (exception == null) getString(R.string.log_export_success, outputFile?.fileName)
             else getString(R.string.log_export_error, ErrorMessages[exception]),
             if (exception == null) Snackbar.LENGTH_SHORT else Snackbar.LENGTH_LONG
-        )
-            .setAnchorView(binding.shareFab)
-            .show()
+        ).show()
     }
 
-    private suspend fun streamingLog() = withContext(Dispatchers.IO) {
-        val builder = ProcessBuilder().command("logcat", "-b", "all", "-v", "threadtime", "*:V")
-        builder.environment()["LC_ALL"] = "C"
-        var process: Process? = null
-        try {
-            process = try {
-                builder.start().also { logcatProcess = it }
-            } catch (e: IOException) {
-                Log.e(TAG, Log.getStackTraceString(e))
-                return@withContext
-            }
-            val stdout = BufferedReader(InputStreamReader(process!!.inputStream, StandardCharsets.UTF_8))
-
-            var posStart = 0
-            var timeLastNotify = System.nanoTime()
-            var priorModified = false
-            val bufferedLogLines = arrayListOf<LogLine>()
-            var timeout = 1000000000L / 2 // The timeout is initially small so that the view gets populated immediately.
-            val MAX_LINES = (1 shl 16) - 1
-            val MAX_BUFFERED_LINES = (1 shl 14) - 1
-
-            while (true) {
-                val line = stdout.readLine() ?: break
-                synchronized(rawLogLock) {
-                    if (rawLogLines.size() >= MAX_LINES)
-                        rawLogLines.popFirst()
-                    rawLogLines.addLast(line)
-                }
-                val logLine = parseLine(line)
-                if (logLine != null) {
-                    bufferedLogLines.add(logLine)
-                } else {
-                    if (bufferedLogLines.isNotEmpty()) {
-                        bufferedLogLines.last().msg += "\n$line"
-                    } else if (!logLines.isEmpty()) {
-                        logLines[logLines.size() - 1].msg += "\n$line"
-                        priorModified = true
-                    }
-                }
-                val timeNow = System.nanoTime()
-                if (bufferedLogLines.size < MAX_BUFFERED_LINES && (timeNow - timeLastNotify) < timeout && stdout.ready())
-                    continue
-                timeout = 1000000000L * 5 / 2 // Increase the timeout after the initial view has something in it.
-                timeLastNotify = timeNow
-
-                withContext(Dispatchers.Main.immediate) {
-                    val isScrolledToBottomAlready = recyclerView?.canScrollVertically(1) == false
-                    if (priorModified) {
-                        logAdapter.notifyItemChanged(posStart - 1)
-                        priorModified = false
-                    }
-                    val fullLen = logLines.size() + bufferedLogLines.size
-                    if (fullLen >= MAX_LINES) {
-                        val numToRemove = fullLen - MAX_LINES + 1
-                        logLines.removeFromStart(numToRemove)
-                        logAdapter.notifyItemRangeRemoved(0, numToRemove)
-                        posStart -= numToRemove
-
-                    }
-                    for (bufferedLine in bufferedLogLines) {
-                        logLines.addLast(bufferedLine)
-                    }
-                    bufferedLogLines.clear()
-                    logAdapter.notifyItemRangeInserted(posStart, logLines.size() - posStart)
-                    posStart = logLines.size()
-
-                    if (isScrolledToBottomAlready) {
-                        recyclerView?.scrollToPosition(logLines.size() - 1)
-                    }
-                }
-            }
-        } finally {
-            logcatProcess = null
-            process?.destroy()
+    private fun levelName(level: AppLog.Level): String = getString(
+        when (level) {
+            AppLog.Level.INFO -> R.string.log_level_info
+            AppLog.Level.WARN -> R.string.log_level_warn
+            AppLog.Level.ERROR -> R.string.log_level_error
         }
-    }
+    )
 
-    private fun parseTime(timeStr: String): Date? {
-        val formatter: DateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
-        return try {
-            formatter.parse("$year-$timeStr")
-        } catch (e: ParseException) {
-            null
+    private fun categoryName(category: AppLog.Category): String = getString(
+        when (category) {
+            AppLog.Category.CONNECTION -> R.string.log_category_connection
+            AppLog.Category.TUNNEL -> R.string.log_category_tunnel
+            AppLog.Category.NOTIFICATION -> R.string.log_category_notification
+            AppLog.Category.EDITOR -> R.string.log_category_editor
+            AppLog.Category.SYSTEM -> R.string.log_category_system
         }
-    }
+    )
 
-    private fun parseLine(line: String): LogLine? {
-        val m: Matcher = THREADTIME_LINE.matcher(line)
-        return if (m.matches()) {
-            LogLine(m.group(2)!!.toInt(), m.group(3)!!.toInt(), parseTime(m.group(1)!!), m.group(4)!!, m.group(5)!!, m.group(6)!!)
-        } else {
-            null
-        }
-    }
-
-    private data class LogLine(val pid: Int, val tid: Int, val time: Date?, val level: String, val tag: String, var msg: String, var isExpanded: Boolean = false)
-
-    companion object {
-        /**
-         * Match a single line of `logcat -v threadtime`, such as:
-         *
-         * <pre>05-26 11:02:36.886 5689 5689 D AndroidRuntime: CheckJNI is OFF.</pre>
-         */
-        private val THREADTIME_LINE: Pattern =
-            Pattern.compile("^(\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}.\\d{3})(?:\\s+[0-9A-Za-z]+)?\\s+(\\d+)\\s+(\\d+)\\s+([A-Z])\\s+(.+?)\\s*: (.*)$")
-        private val LOGS: MutableMap<String, ByteArray> = ConcurrentHashMap()
-        private const val TAG = "AmneziaWG/LogViewerActivity"
+    private fun levelColor(level: AppLog.Level): Int = when (level) {
+        AppLog.Level.INFO -> infoColor
+        AppLog.Level.WARN -> warningColor
+        AppLog.Level.ERROR -> errorColor
     }
 
     private inner class LogEntryAdapter : RecyclerView.Adapter<LogEntryAdapter.ViewHolder>() {
+        private var entries: List<AppLog.Entry> = emptyList()
+        private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+        private val dateFormatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+        fun submit(newEntries: List<AppLog.Entry>) {
+            entries = newEntries
+            notifyDataSetChanged()
+        }
 
         private inner class ViewHolder(val layout: View) : RecyclerView.ViewHolder(layout)
 
-        private fun levelToColor(level: String): Int {
-            return when (level) {
-                "V", "D" -> debugColor
-                "E" -> errorColor
-                "I" -> infoColor
-                "W" -> warningColor
-                else -> defaultColor
-            }
-        }
-
-        override fun getItemCount() = logLines.size()
+        override fun getItemCount() = entries.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
             val view = LayoutInflater.from(parent.context)
@@ -340,42 +245,48 @@ class LogViewerActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-            val line = logLines[position]
-            val spannable = if (position > 0 && logLines[position - 1].tag == line.tag)
-                SpannableString(line.msg)
-            else
-                SpannableString("${line.tag}: ${line.msg}").apply {
-                    setSpan(StyleSpan(BOLD), 0, "${line.tag}:".length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    setSpan(
-                        ForegroundColorSpan(levelToColor(line.level)),
-                        0, "${line.tag}:".length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
-                }
+            val entry = entries[position]
+            val color = levelColor(entry.level)
+            val date = Date(entry.timeMillis)
             holder.layout.apply {
-                findViewById<MaterialTextView>(R.id.log_date).text = line.time?.toString() ?: ""
-                findViewById<MaterialTextView>(R.id.log_msg).apply {
-                    isSingleLine = !line.isExpanded
-                    text = spannable
-                    setOnClickListener {
-                        line.isExpanded = !line.isExpanded
-                        isSingleLine = !line.isExpanded
-                    }
+                findViewById<View>(R.id.log_level_dot).background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color)
                 }
+                findViewById<MaterialTextView>(R.id.log_level).apply {
+                    text = levelName(entry.level)
+                    setTextColor(color)
+                }
+                findViewById<MaterialTextView>(R.id.log_category).text = categoryName(entry.category)
+                findViewById<MaterialTextView>(R.id.log_date).text =
+                    "${dateFormatter.format(date)}  ${timeFormatter.format(date)}"
+                findViewById<MaterialTextView>(R.id.log_msg).text = entry.message
             }
         }
     }
 
+    /**
+     * Kept for the manifest-declared exported-log provider; serves the
+     * current [AppLog] contents as plain text.
+     */
     class ExportedLogContentProvider : ContentProvider() {
-        private fun logForUri(uri: Uri): ByteArray? = LOGS[uri.pathSegments.lastOrNull()]
+        private fun logBytes(): ByteArray {
+            val ctx = context ?: return ByteArray(0)
+            AppLog.init(ctx)
+            return AppLog.exportText(
+                levelName = { it.name },
+                categoryName = { it.name }
+            ).toByteArray(Charsets.UTF_8)
+        }
 
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null
 
-        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? =
-            logForUri(uri)?.let {
-                val m = MatrixCursor(arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), 1)
-                m.addRow(arrayOf("amneziawg-log.txt", it.size.toLong()))
-                m
-            }
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
+            val bytes = logBytes()
+            val m = MatrixCursor(arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), 1)
+            m.addRow(arrayOf("amneziawg-log.txt", bytes.size.toLong()))
+            return m
+        }
 
         override fun onCreate(): Boolean = true
 
@@ -383,14 +294,14 @@ class LogViewerActivity : AppCompatActivity() {
 
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
 
-        override fun getType(uri: Uri): String? = logForUri(uri)?.let { "text/plain" }
+        override fun getType(uri: Uri): String? = "text/plain"
 
         override fun getStreamTypes(uri: Uri, mimeTypeFilter: String): Array<String>? =
             getType(uri)?.let { if (compareMimeTypes(it, mimeTypeFilter)) arrayOf(it) else null }
 
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
             if (mode != "r") return null
-            val log = logForUri(uri) ?: return null
+            val log = logBytes()
             return openPipeHelper(uri, "text/plain", null, log) { output, _, _, _, l ->
                 try {
                     FileOutputStream(output.fileDescriptor).write(l!!)

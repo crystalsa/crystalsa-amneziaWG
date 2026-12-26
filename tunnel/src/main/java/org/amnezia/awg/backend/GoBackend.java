@@ -961,6 +961,9 @@ public final class GoBackend implements Backend {
                     delegate.onTunnelStateChangedFromNotification(tunnel, State.DOWN);
             } catch (final Exception e) {
                 Log.e(TAG, "Failed to pause tunnel", e);
+                final TunnelControlDelegate delegate = controlDelegate;
+                if (delegate != null)
+                    delegate.onNotificationActionFailed(tunnel.getName(), "pause", e);
                 clearPausedStateLocked();
                 stopTrafficNotification();
                 stopServiceIfRunning();
@@ -1054,6 +1057,8 @@ public final class GoBackend implements Backend {
                 Log.i(TAG, "Resume of tunnel " + targetName + " cancelled");
             } catch (final Exception e) {
                 Log.e(TAG, "Failed to resume tunnel", e);
+                if (delegate != null)
+                    delegate.onNotificationActionFailed(targetTunnel.getName(), "resume", e);
                 // Keep paused state intact so Resume and Disconnect buttons
                 // continue working; the native handle was already cleared.
                 pausedTunnel = targetTunnel;
@@ -1091,6 +1096,9 @@ public final class GoBackend implements Backend {
                 }
             } catch (final Exception e) {
                 Log.e(TAG, "Failed to disconnect tunnel", e);
+                final TunnelControlDelegate delegate = controlDelegate;
+                if (delegate != null && targetName != null)
+                    delegate.onNotificationActionFailed(targetName, "disconnect", e);
                 stopTrafficNotification();
                 stopServiceIfRunning();
             }
@@ -1357,6 +1365,11 @@ public final class GoBackend implements Backend {
          */
         default void runNotificationAction(final Runnable action) {
             action.run();
+        }
+
+        /** A pause/resume/disconnect from the notification failed. */
+        default void onNotificationActionFailed(final String tunnelName, final String action,
+                                                final Throwable error) {
         }
 
         /** Whether statistics are currently visible in the UI. */
