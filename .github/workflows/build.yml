@@ -19,9 +19,16 @@ on:
         required: false
         default: "master"
 
+# Least privilege: this workflow only reads the repo and uploads artifacts.
+permissions:
+  contents: read
+
 concurrency:
-  group: android-build-${{ github.ref }}
-  cancel-in-progress: true
+  # Push builds of the same ref supersede each other (cancel-in-progress).
+  # Manual (workflow_dispatch) builds get a unique group per run, so two
+  # manual builds never cancel each other and are not cancelled by pushes.
+  group: "android-build-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   build:
@@ -35,6 +42,7 @@ jobs:
         ref: ${{ inputs.ref || github.ref }}
         submodules: recursive
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Set up JDK
       uses: actions/setup-java@v4
@@ -55,9 +63,11 @@ jobs:
     - name: Configure build
       id: cfg
       shell: bash
+      env:
+        TARGET: ${{ inputs.target || 'debug_apk' }}
       run: |
         set -euo pipefail
-        case "${{ inputs.target || 'debug_apk' }}" in
+        case "${TARGET}" in
           release_aab)
             echo "gradle_task=bundleRelease" >> "$GITHUB_OUTPUT"
             echo "kind=aab" >> "$GITHUB_OUTPUT"
@@ -71,7 +81,7 @@ jobs:
             echo "needs_signing=false" >> "$GITHUB_OUTPUT"
             ;;
           *)
-            echo "Unknown target" >&2
+            echo "Unknown target: ${TARGET}" >&2
             exit 1
             ;;
         esac
@@ -84,19 +94,19 @@ jobs:
       run: |
         set -euo pipefail
         if [[ -z "${KEYSTORE_B64}" ]]; then
-          echo "Missing secret ANDROID_KEYSTORE_BASE64" >&2
+          echo "::error::Missing secret ANDROID_KEYSTORE_BASE64; cannot sign the release AAB."
           exit 1
         fi
         echo "${KEYSTORE_B64}" | base64 --decode > release.keystore.jks
+        if [[ ! -s release.keystore.jks ]]; then
+          echo "::error::Decoded release keystore is empty; check ANDROID_KEYSTORE_BASE64."
+          exit 1
+        fi
         echo "KEYSTORE_PATH=${PWD}/release.keystore.jks" >> "$GITHUB_ENV"
 
-    - name: Cache debug keystore for a stable signature
-      if: ${{ steps.cfg.outputs.needs_signing == 'false' }}
-      uses: actions/cache@v4
-      with:
-        path: ~/.android/debug.keystore
-        key: debug-keystore-v1
-
+    # NOTE: the debug keystore is deliberately NOT cached. Caching it would
+    # store the signing key (restored from the secret) in the Actions cache.
+    # The ANDROID_DEBUG_KEYSTORE_BASE64 secret is the only source.
     - name: Restore stable debug keystore (optional)
       if: ${{ steps.cfg.outputs.needs_signing == 'false' }}
       shell: bash
@@ -107,35 +117,46 @@ jobs:
         if [[ -n "${DEBUG_KEYSTORE_B64}" ]]; then
           mkdir -p "${HOME}/.android"
           echo "${DEBUG_KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
-          echo "Stable debug keystore restored"
+          if [[ ! -s "${HOME}/.android/debug.keystore" ]]; then
+            echo "::error::Decoded debug keystore is empty; check ANDROID_DEBUG_KEYSTORE_BASE64."
+            exit 1
+          fi
+          echo "Stable debug keystore restored from secret"
         else
-          echo "No stable debug keystore secret; a fresh debug key will be generated"
+          echo "::warning title=No stable debug keystore::Secret ANDROID_DEBUG_KEYSTORE_BASE64 is not set, so this debug APK will be signed with a fresh, ephemeral debug key. Its signature will differ from previous builds and it will NOT install over an already-installed copy. Set the secret for a stable signature (releases refuse to build without it)."
         fi
 
     - name: Build
       shell: bash
+      env:
+        GRADLE_TASK: ${{ steps.cfg.outputs.gradle_task }}
       run: |
         set -euo pipefail
         chmod +x ./gradlew
-        ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
+        ./gradlew --no-daemon --stacktrace "${GRADLE_TASK}"
 
     - name: Locate built artifact
       id: locate
       shell: bash
+      env:
+        KIND: ${{ steps.cfg.outputs.kind }}
       run: |
         set -euo pipefail
-        
-        if [[ "${{ steps.cfg.outputs.kind }}" == "aab" ]]; then
+
+        if [[ "${KIND}" == "aab" ]]; then
           FILE="./app/build/outputs/bundle/release/app-release.aab"
         else
           FILE="./app/build/outputs/apk/debug/app-debug.apk"
         fi
-        
-        if [[ -z "${FILE}" ]]; then
-          echo "Built file not found" >&2
+
+        if [[ ! -f "${FILE}" ]]; then
+          echo "::error::Built file not found: ${FILE}"
+          echo "Contents of app/build/outputs (if any):" >&2
+          find app/build/outputs -type f >&2 || true
           exit 1
         fi
-        
+
+        ls -lh "${FILE}"
         echo "built_file=${FILE}" >> "$GITHUB_OUTPUT"
 
     - name: Sign AAB
@@ -145,24 +166,35 @@ jobs:
       env:
         KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        BUILT_FILE: ${{ steps.locate.outputs.built_file }}
       run: |
         set -euo pipefail
-        
-        AAB="${{ steps.locate.outputs.built_file }}"
+
+        AAB="${BUILT_FILE}"
         SIGNED_AAB="${AAB%.aab}-signed.aab"
-        
-        if [[ -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" ]]; then
-          echo "Missing one of secrets: ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS" >&2
+
+        if [[ ! -f "${AAB}" ]]; then
+          echo "::error::AAB to sign not found: ${AAB}"
           exit 1
         fi
-        
+
+        if [[ -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" ]]; then
+          echo "::error::Missing one of secrets: ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS"
+          exit 1
+        fi
+
         jarsigner \
           -keystore "${KEYSTORE_PATH}" \
           -storepass "${KEYSTORE_PASSWORD}" \
           -signedjar "${SIGNED_AAB}" \
           "${AAB}" \
           "${KEY_ALIAS}"
-        
+
+        if [[ ! -f "${SIGNED_AAB}" ]]; then
+          echo "::error::Signed AAB was not created: ${SIGNED_AAB}"
+          exit 1
+        fi
+
         echo "final_file=${SIGNED_AAB}" >> "$GITHUB_OUTPUT"
 
     - name: Upload artifact

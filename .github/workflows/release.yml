@@ -21,6 +21,7 @@ permissions:
   contents: write
 
 concurrency:
+  # Re-runs for the same version queue instead of cancelling each other.
   group: release-${{ inputs.version }}
   cancel-in-progress: false
 
@@ -28,12 +29,50 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+    # Validate first, before checkout/build, so a bad version fails fast.
+    # All dispatch inputs reach shell code only via env:, never by direct
+    # ${{ inputs.* }} interpolation inside run: (script-injection safe).
+    - name: Validate version and derive versionCode
+      id: meta
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ ! "${VERSION}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+          echo "::error::Invalid version '${VERSION}'. Expected format vX.Y.Z (e.g. v0.2.0)."
+          exit 1
+        fi
+        MAJOR="${BASH_REMATCH[1]}"
+        MINOR="${BASH_REMATCH[2]}"
+        PATCH="${BASH_REMATCH[3]}"
+        # Minor/patch must stay below 100 so the derived versionCode below
+        # stays unambiguous and strictly increases with the version.
+        if (( 10#${MINOR} > 99 || 10#${PATCH} > 99 )); then
+          echo "::error::Invalid version '${VERSION}': minor and patch must each be 0-99."
+          exit 1
+        fi
+        # Monotonic versionCode derived from the version itself:
+        #   1000 + X*10000 + Y*100 + Z   (v0.2.0 -> 1200, v0.2.1 -> 1201)
+        # The 1000 base keeps it above the gradle.properties default (13)
+        # and above the old 100+commit-count scheme, so upgrades install
+        # over previous releases. 10# guards against octal parsing.
+        VERSION_CODE=$((1000 + 10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH}))
+        if (( VERSION_CODE > 2100000000 )); then
+          echo "::error::Derived versionCode ${VERSION_CODE} exceeds the Android maximum 2100000000."
+          exit 1
+        fi
+        echo "version_name=${VERSION#v}" >> "$GITHUB_OUTPUT"
+        echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+        echo "Version ${VERSION} -> versionName=${VERSION#v}, versionCode=${VERSION_CODE}"
+
     - name: Checkout
       uses: actions/checkout@v4
       with:
         ref: ${{ inputs.ref }}
         submodules: recursive
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Set up JDK
       uses: actions/setup-java@v4
@@ -49,47 +88,80 @@ jobs:
       with:
         packages: platform-tools
 
+    # The secret is the only source of the signing key (never cached).
+    # Without it the APK would be signed with a fresh, random debug key
+    # and could not be installed over previous releases, so refuse to
+    # publish instead of silently shipping an ephemeral signature.
     - name: Restore stable debug keystore
       shell: bash
       env:
         DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
       run: |
         set -euo pipefail
-        if [[ -n "${DEBUG_KEYSTORE_B64}" ]]; then
-          mkdir -p "${HOME}/.android"
-          echo "${DEBUG_KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
-          echo "Stable debug keystore restored from secret"
-        else
-          echo "No ANDROID_DEBUG_KEYSTORE_BASE64 secret; using project/default debug keystore"
+        if [[ -z "${DEBUG_KEYSTORE_B64}" ]]; then
+          echo "::error::Missing secret ANDROID_DEBUG_KEYSTORE_BASE64. Refusing to publish a release signed with a random/ephemeral debug key; set the secret to the stable debug keystore (base64) and re-run."
+          exit 1
         fi
+        mkdir -p "${HOME}/.android"
+        echo "${DEBUG_KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
+        if [[ ! -s "${HOME}/.android/debug.keystore" ]]; then
+          echo "::error::Decoded debug keystore is empty; check ANDROID_DEBUG_KEYSTORE_BASE64."
+          exit 1
+        fi
+        echo "Stable debug keystore restored from secret"
 
     - name: Build APK
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+        VERSION_CODE: ${{ steps.meta.outputs.version_code }}
       run: |
         set -euo pipefail
         chmod +x ./gradlew
-        VERSION_NAME="${{ inputs.version }}"
-        VERSION_NAME="${VERSION_NAME#v}"
-        COMMIT_COUNT="$(git rev-list --count HEAD)"
-        VERSION_CODE=$((100 + COMMIT_COUNT))
+        # app/build.gradle.kts reads these via providers.gradleProperty(...).
         ./gradlew --no-daemon --stacktrace assembleDebug \
           -PamneziawgVersionName="${VERSION_NAME}" \
           -PamneziawgVersionCode="${VERSION_CODE}"
-        cp app/build/outputs/apk/debug/app-debug.apk "AmneziaWG-fork-${{ inputs.version }}.apk"
-        ls -lh "AmneziaWG-fork-${{ inputs.version }}.apk"
+        BUILT_APK="app/build/outputs/apk/debug/app-debug.apk"
+        if [[ ! -f "${BUILT_APK}" ]]; then
+          echo "::error::Built APK not found: ${BUILT_APK}"
+          find app/build/outputs -type f >&2 || true
+          exit 1
+        fi
+        RELEASE_APK="AmneziaWG-fork-${VERSION}.apk"
+        cp "${BUILT_APK}" "${RELEASE_APK}"
+        if [[ ! -f "${RELEASE_APK}" ]]; then
+          echo "::error::Release APK was not created: ${RELEASE_APK}"
+          exit 1
+        fi
+        ls -lh "${RELEASE_APK}"
 
     - name: Publish GitHub Release
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+        TITLE: ${{ inputs.title }}
+        NOTES: ${{ inputs.notes }}
       run: |
         set -euo pipefail
+        RELEASE_APK="AmneziaWG-fork-${VERSION}.apk"
+        if [[ ! -f "${RELEASE_APK}" ]]; then
+          echo "::error::Release APK not found: ${RELEASE_APK}"
+          exit 1
+        fi
         SHA="$(git rev-parse HEAD)"
-        if gh release view -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" >/dev/null 2>&1; then
-          gh release upload -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" --clobber
+        if gh release view -R crystalsa/crystalsa-amneziaWG "${VERSION}" >/dev/null 2>&1; then
+          # Re-running an existing release also refreshes title/notes,
+          # not just the uploaded asset.
+          gh release edit -R crystalsa/crystalsa-amneziaWG "${VERSION}" \
+            --title "${TITLE}" \
+            --notes "${NOTES}"
+          gh release upload -R crystalsa/crystalsa-amneziaWG "${VERSION}" "${RELEASE_APK}" --clobber
         else
-          gh release create -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" \
+          gh release create -R crystalsa/crystalsa-amneziaWG "${VERSION}" "${RELEASE_APK}" \
             --target "${SHA}" \
-            --title "${{ inputs.title }}" \
-            --notes "${{ inputs.notes }}"
+            --title "${TITLE}" \
+            --notes "${NOTES}"
         fi

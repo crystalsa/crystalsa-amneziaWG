@@ -185,14 +185,20 @@ class Application : android.app.Application() {
 
                 for (tunnel in activeTunnels) {
                     try {
-                        if (tunnel.state != org.amnezia.awg.backend.Tunnel.State.UP) continue
-                        Log.d(TAG, "Disconnecting tunnel: ${tunnel.name}")
-                        tunnel.setStateAsync(org.amnezia.awg.backend.Tunnel.State.DOWN)
-                        kotlinx.coroutines.delay(500)
-                        if (networkState.getCurrentNetworkType() == NetworkType.NONE) break
-                        Log.d(TAG, "Reconnecting tunnel: ${tunnel.name}")
-                        tunnel.setStateAsync(org.amnezia.awg.backend.Tunnel.State.UP)
-                        Log.i(TAG, "Successfully reconnected tunnel: ${tunnel.name}")
+                        // Locked down/wait/up in TunnelManager: a Pause
+                        // tapped during the reconnect is applied afterwards
+                        // instead of being ignored, and an already paused
+                        // tunnel is not brought back up.
+                        Log.d(TAG, "Reconnecting tunnel after network change: ${tunnel.name}")
+                        val reconnected = tunnelManager.reconnectTunnelAfterNetworkChange(tunnel) {
+                            networkState.getCurrentNetworkType() != NetworkType.NONE
+                        }
+                        if (reconnected) {
+                            Log.i(TAG, "Successfully reconnected tunnel: ${tunnel.name}")
+                        } else {
+                            Log.i(TAG, "Skipped reconnecting tunnel (paused, down, or network lost): ${tunnel.name}")
+                            if (networkState.getCurrentNetworkType() == NetworkType.NONE) break
+                        }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {

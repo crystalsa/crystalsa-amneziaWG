@@ -35,6 +35,11 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
 
     private var family = DecoyPacketGenerator.Family.QUIC
     private var currentSet: List<String> = DecoyPacketGenerator.generate(family)
+    // Save-name dialog state, so rotation neither loses the dialog nor the
+    // name typed into it.
+    private var saveNameDialogShowing = false
+    private var saveNameInput: EditText? = null
+    private var restoredSaveName: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,6 +53,9 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
             if (!savedSet.isNullOrEmpty()) {
                 currentSet = savedSet
             }
+            if (savedInstanceState.getBoolean(KEY_STATE_SAVE_DIALOG)) {
+                restoredSaveName = savedInstanceState.getString(KEY_STATE_SAVE_NAME) ?: ""
+            }
         }
     }
 
@@ -55,6 +63,9 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
         super.onSaveInstanceState(outState)
         outState.putString(KEY_STATE_FAMILY, family.name)
         outState.putStringArrayList(KEY_STATE_SET, ArrayList(currentSet))
+        outState.putBoolean(KEY_STATE_SAVE_DIALOG, saveNameDialogShowing)
+        if (saveNameDialogShowing)
+            outState.putString(KEY_STATE_SAVE_NAME, saveNameInput?.text?.toString())
     }
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
@@ -110,6 +121,11 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
             showSavedSets { showPreview() }
         }
 
+        restoredSaveName?.let { name ->
+            restoredSaveName = null
+            view.post { if (isAdded) promptAndSaveCurrentSet(name) }
+        }
+
         return view
     }
 
@@ -127,46 +143,79 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     private fun savedSets(): JSONArray =
         try { JSONArray(prefs().getString(KEY_SETS, "[]")) } catch (_: Exception) { JSONArray() }
 
-    private fun persistSets(sets: JSONArray) {
-        prefs().edit().putString(KEY_SETS, sets.toString()).apply()
-    }
+    private fun persistSets(sets: JSONArray): Boolean =
+        // commit, not apply: a saved set must survive an immediate process kill.
+        prefs().edit().putString(KEY_SETS, sets.toString()).commit()
 
-    private fun promptAndSaveCurrentSet() {
+    private fun promptAndSaveCurrentSet(restoredName: String? = null) {
+        if (saveNameDialogShowing) return
         val ctx = requireContext()
         val time = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
         val defaultName = "${family.name} $time"
+        val initialName = restoredName ?: defaultName
         val density = ctx.resources.displayMetrics.density
         val pad = (20 * density).toInt()
         val input = EditText(ctx).apply {
             hint = getString(R.string.decoy_save_name_hint)
-            setText(defaultName)
-            setSelection(defaultName.length)
+            setText(initialName)
+            setSelection(initialName.length)
             setSingleLine(true)
         }
         val container = android.widget.FrameLayout(ctx).apply {
             setPadding(pad, (8 * density).toInt(), pad, 0)
             addView(input)
         }
+        saveNameDialogShowing = true
+        saveNameInput = input
         MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.decoy_save_dialog_title)
             .setView(container)
             .setPositiveButton(R.string.save) { _, _ ->
                 val chosenName = input.text.toString().trim().ifEmpty { defaultName }
-                saveCurrentSet(chosenName)
-                Toast.makeText(ctx, R.string.decoy_set_saved, Toast.LENGTH_SHORT).show()
+                if (saveCurrentSet(chosenName))
+                    Toast.makeText(ctx, R.string.decoy_set_saved, Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener {
+                saveNameDialogShowing = false
+                saveNameInput = null
+            }
             .show()
     }
 
-    private fun saveCurrentSet(name: String) {
+    /** Returns false when the set was not stored (cap reached or write failed). */
+    private fun saveCurrentSet(name: String): Boolean {
         val sets = savedSets()
         val entry = JSONObject()
             .put("name", name)
             .put("family", family.name)
             .put("packets", JSONArray(currentSet))
-        sets.put(entry)
-        persistSets(sets)
+        // No duplicates: an entry with the same name or the same packets is
+        // replaced instead of adding another copy.
+        var existingIndex = -1
+        for (i in 0 until sets.length()) {
+            val existing = sets.optJSONObject(i) ?: continue
+            val sameName = existing.optString("name").equals(name, ignoreCase = true)
+            val samePackets = existing.optJSONArray("packets")?.toString() == JSONArray(currentSet).toString()
+            if (sameName || samePackets) {
+                existingIndex = i
+                break
+            }
+        }
+        if (existingIndex >= 0) {
+            sets.put(existingIndex, entry)
+        } else {
+            if (sets.length() >= MAX_SAVED_SETS) {
+                Toast.makeText(
+                    requireContext(),
+                    "Maximum of $MAX_SAVED_SETS saved sets reached",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return false
+            }
+            sets.put(entry)
+        }
+        return persistSets(sets)
     }
 
     private fun showSavedSets(onLoaded: () -> Unit) {
@@ -210,14 +259,21 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
                     dialog?.dismiss()
                 }
 
-                row.findViewById<ImageButton>(R.id.decoy_set_delete).setOnClickListener {
-                    if (position !in items.indices) return@setOnClickListener
-                    items.removeAt(position)
+                val deleteButton = row.findViewById<ImageButton>(R.id.decoy_set_delete)
+                deleteButton.isEnabled = true
+                deleteButton.setOnClickListener { button ->
+                    // Delete by identity, not the captured position: a fast
+                    // second tap on this row must not delete the next set.
+                    val index = items.indexOf(obj)
+                    if (index < 0) return@setOnClickListener
+                    button.isEnabled = false
+                    items.removeAt(index)
                     val updated = JSONArray()
                     items.forEach { updated.put(it) }
-                    persistSets(updated)
+                    val persisted = persistSets(updated)
                     notifyDataSetChanged()
-                    Toast.makeText(ctx, R.string.decoy_set_deleted, Toast.LENGTH_SHORT).show()
+                    if (persisted)
+                        Toast.makeText(ctx, R.string.decoy_set_deleted, Toast.LENGTH_SHORT).show()
                     if (items.isEmpty()) {
                         dialog?.dismiss()
                     }
@@ -235,7 +291,7 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
                     .setTitle(R.string.decoy_delete_all_confirm_title)
                     .setMessage(R.string.decoy_delete_all_confirm_message)
                     .setPositiveButton(R.string.delete) { _, _ ->
-                        prefs().edit().remove(KEY_SETS).apply()
+                        prefs().edit().remove(KEY_SETS).commit()
                     }
                     .setNegativeButton(R.string.cancel, null)
                     .show()
@@ -255,5 +311,8 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
         private const val KEY_SETS = "saved_sets"
         private const val KEY_STATE_FAMILY = "state_family"
         private const val KEY_STATE_SET = "state_set"
+        private const val KEY_STATE_SAVE_DIALOG = "state_save_dialog"
+        private const val KEY_STATE_SAVE_NAME = "state_save_name"
+        private const val MAX_SAVED_SETS = 50
     }
 }

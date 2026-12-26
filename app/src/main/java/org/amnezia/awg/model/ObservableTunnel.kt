@@ -51,8 +51,12 @@ class ObservableTunnel internal constructor(
     var state = state
         private set
 
+    // A tunnel that is already UP when first observed (e.g. restored after
+    // process restart) is shown as connected; the backend status callback
+    // corrects this to CONNECTING if no handshake has completed yet.
     @get:Bindable
-    var connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED
+    var connectionStatus: ConnectionStatus =
+        if (state == Tunnel.State.UP) ConnectionStatus.CONNECTED else ConnectionStatus.DISCONNECTED
         private set
 
     override fun onStateChange(newState: Tunnel.State) {
@@ -170,6 +174,7 @@ class ObservableTunnel internal constructor(
         if (statistics == null || state != Tunnel.State.UP) {
             prevRx = -1L
             prevTx = -1L
+            prevStatsTime = 0L
             if (trafficText.isNotEmpty()) {
                 trafficText = ""
                 notifyPropertyChanged(BR.trafficText)
@@ -178,9 +183,20 @@ class ObservableTunnel internal constructor(
             val rx = statistics.totalRx()
             val tx = statistics.totalTx()
             val now = android.os.SystemClock.elapsedRealtime()
-            val seconds = if (prevStatsTime == 0L) 1.0 else maxOf(0.001, (now - prevStatsTime) / 1000.0)
-            val rxRate = if (prevRx < 0) 0L else maxOf(0L, Math.round((rx - prevRx) / seconds))
-            val txRate = if (prevTx < 0) 0L else maxOf(0L, Math.round((tx - prevTx) / seconds))
+            val elapsedMs = now - prevStatsTime
+            if (prevRx >= 0 && prevTx >= 0 && prevStatsTime != 0L && elapsedMs < MIN_STATS_INTERVAL_MS) {
+                // Sample too close to the previous one: a rate computed over
+                // such a short window would spike. Keep the old baseline so
+                // the next sample covers the accumulated interval.
+                return statistics
+            }
+            // First sample, or first after a long gap (e.g. returning from
+            // the background): only reset the baseline, report no rate yet.
+            val isBaselineSample = prevRx < 0 || prevTx < 0 || prevStatsTime == 0L ||
+                elapsedMs > MAX_STATS_INTERVAL_MS
+            val seconds = elapsedMs / 1000.0
+            val rxRate = if (isBaselineSample) 0L else maxOf(0L, Math.round((rx - prevRx) / seconds))
+            val txRate = if (isBaselineSample) 0L else maxOf(0L, Math.round((tx - prevTx) / seconds))
             prevRx = rx
             prevTx = tx
             prevStatsTime = now
@@ -196,5 +212,7 @@ class ObservableTunnel internal constructor(
 
     companion object {
         private const val TAG = "AmneziaWG/ObservableTunnel"
+        private const val MIN_STATS_INTERVAL_MS = 500L
+        private const val MAX_STATS_INTERVAL_MS = 10_000L
     }
 }

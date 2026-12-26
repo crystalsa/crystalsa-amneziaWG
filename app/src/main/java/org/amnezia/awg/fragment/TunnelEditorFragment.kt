@@ -42,9 +42,29 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
     private var haveShownKeys = false
     private var binding: TunnelEditorFragmentBinding? = null
     private var tunnel: ObservableTunnel? = null
+    private var configLoaded = false
+    // Decoy packets applied before the existing config finished loading;
+    // held here and applied on top of the loaded config instead of being
+    // overwritten by it.
+    private var pendingDecoyPackets: Array<String>? = null
+
+    private fun applyDecoyPackets(packets: Array<String>) {
+        binding?.config?.`interface`?.apply {
+            specialJunkI1 = packets.getOrElse(0) { "" }
+            specialJunkI2 = packets.getOrElse(1) { "" }
+            specialJunkI3 = packets.getOrElse(2) { "" }
+            specialJunkI4 = packets.getOrElse(3) { "" }
+            specialJunkI5 = packets.getOrElse(4) { "" }
+        }
+    }
 
     private fun onConfigLoaded(config: Config) {
         binding?.config = ConfigProxy(config)
+        configLoaded = true
+        pendingDecoyPackets?.let {
+            pendingDecoyPackets = null
+            applyDecoyPackets(it)
+        }
     }
 
     private fun onConfigSaved(savedTunnel: Tunnel, throwable: Throwable?) {
@@ -80,16 +100,23 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
             executePendingBindings()
             privateKeyTextLayout.setEndIconOnClickListener { config?.`interface`?.generateKeyPair() }
             decoyPacketsButton.setOnClickListener {
-                DecoyPacketsSheet().show(childFragmentManager, "decoy_packets")
+                if (childFragmentManager.findFragmentByTag(TAG_DECOY_SHEET) != null)
+                    return@setOnClickListener
+                // showNow so a fast double tap sees the sheet already added.
+                DecoyPacketsSheet().showNow(childFragmentManager, TAG_DECOY_SHEET)
             }
             childFragmentManager.setFragmentResultListener(DecoyPacketsSheet.REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
-                config?.`interface`?.apply {
-                    specialJunkI1 = bundle.getString(DecoyPacketsSheet.RESULT_I1) ?: ""
-                    specialJunkI2 = bundle.getString(DecoyPacketsSheet.RESULT_I2) ?: ""
-                    specialJunkI3 = bundle.getString(DecoyPacketsSheet.RESULT_I3) ?: ""
-                    specialJunkI4 = bundle.getString(DecoyPacketsSheet.RESULT_I4) ?: ""
-                    specialJunkI5 = bundle.getString(DecoyPacketsSheet.RESULT_I5) ?: ""
-                }
+                val packets = arrayOf(
+                    bundle.getString(DecoyPacketsSheet.RESULT_I1) ?: "",
+                    bundle.getString(DecoyPacketsSheet.RESULT_I2) ?: "",
+                    bundle.getString(DecoyPacketsSheet.RESULT_I3) ?: "",
+                    bundle.getString(DecoyPacketsSheet.RESULT_I4) ?: "",
+                    bundle.getString(DecoyPacketsSheet.RESULT_I5) ?: ""
+                )
+                if (configLoaded)
+                    applyDecoyPackets(packets)
+                else
+                    pendingDecoyPackets = packets
             }
             childFragmentManager.setFragmentResultListener(AppListDialogFragment.REQUEST_SELECTION, viewLifecycleOwner) { _, bundle ->
                 val currentBinding = binding ?: return@setFragmentResultListener
@@ -210,8 +237,12 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        if (binding != null) outState.putParcelable(KEY_LOCAL_CONFIG, binding!!.config)
+        // Only save a fully loaded config. Saving the empty placeholder
+        // while loading is still in flight would restore an empty editor
+        // after rotation and never reload the real config.
+        if (binding != null && configLoaded) outState.putParcelable(KEY_LOCAL_CONFIG, binding!!.config)
         outState.putString(KEY_ORIGINAL_NAME, if (tunnel == null) null else tunnel!!.name)
+        pendingDecoyPackets?.let { outState.putStringArray(KEY_PENDING_DECOY, it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -219,19 +250,32 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
         oldTunnel: ObservableTunnel?,
         newTunnel: ObservableTunnel?
     ) {
+        if (newTunnel !== tunnel)
+            pendingDecoyPackets = null
         tunnel = newTunnel
         if (binding == null) return
         binding!!.config = ConfigProxy()
         if (tunnel != null) {
+            configLoaded = false
             binding!!.name = tunnel!!.name
+            val loadingTunnel = tunnel!!
             lifecycleScope.launch {
                 try {
-                    onConfigLoaded(tunnel!!.getConfigAsync())
+                    val config = loadingTunnel.getConfigAsync()
+                    // Ignore a stale load if the selection moved on meanwhile.
+                    if (tunnel === loadingTunnel)
+                        onConfigLoaded(config)
                 } catch (_: Throwable) {
                 }
             }
         } else {
+            // A new tunnel edits the fresh proxy directly; nothing to load.
+            configLoaded = true
             binding!!.name = ""
+            pendingDecoyPackets?.let {
+                pendingDecoyPackets = null
+                applyDecoyPackets(it)
+            }
         }
     }
 
@@ -290,9 +334,21 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
             onSelectedTunnelChanged(null, selectedTunnel)
         } else {
             tunnel = selectedTunnel
-            val config = BundleCompat.getParcelable(savedInstanceState, KEY_LOCAL_CONFIG, ConfigProxy::class.java)!!
+            pendingDecoyPackets = savedInstanceState.getStringArray(KEY_PENDING_DECOY)
+            val config = BundleCompat.getParcelable(savedInstanceState, KEY_LOCAL_CONFIG, ConfigProxy::class.java)
             val originalName = savedInstanceState.getString(KEY_ORIGINAL_NAME)
-            if (tunnel != null && tunnel!!.name != originalName) onSelectedTunnelChanged(null, tunnel) else binding!!.config = config
+            if (config == null || (tunnel != null && tunnel!!.name != originalName)) {
+                // No loaded config was saved (e.g. rotation during loading):
+                // load it now instead of showing an empty editor.
+                onSelectedTunnelChanged(null, tunnel)
+            } else {
+                binding!!.config = config
+                configLoaded = true
+                pendingDecoyPackets?.let {
+                    pendingDecoyPackets = null
+                    applyDecoyPackets(it)
+                }
+            }
         }
         super.onViewStateRestored(savedInstanceState)
     }
@@ -342,6 +398,8 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
     companion object {
         private const val KEY_LOCAL_CONFIG = "local_config"
         private const val KEY_ORIGINAL_NAME = "original_name"
+        private const val KEY_PENDING_DECOY = "pending_decoy"
+        private const val TAG_DECOY_SHEET = "decoy_packets"
         private const val TAG = "AmneziaWG/TunnelEditorFragment"
     }
 }

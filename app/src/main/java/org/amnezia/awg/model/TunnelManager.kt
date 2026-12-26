@@ -38,6 +38,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -46,6 +47,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -58,6 +60,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private val operationMutex = Mutex()
     private val foregroundUiCount = AtomicInteger(0)
     private val isUiForeground = MutableStateFlow(false)
+    private val tunnelListUiCount = AtomicInteger(0)
+    private val isTunnelListVisible = MutableStateFlow(false)
+    // Handshake confirmed before the UI marked the tunnel UP (fast connect);
+    // applied as soon as the UP transition is processed. Main-thread only.
+    private var pendingConnectedStatus = false
+    @Volatile
     private var haveLoaded = false
 
     fun onUiStarted() {
@@ -70,6 +78,24 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         if (remaining == 0) {
             foregroundUiCount.set(0)
             isUiForeground.value = false
+        }
+    }
+
+    /**
+     * Statistics are polled only while the tunnel list page is visible.
+     * TunnelListFragment must call this from onStart() and
+     * [onTunnelListStopped] from onStop().
+     */
+    fun onTunnelListStarted() {
+        if (tunnelListUiCount.incrementAndGet() > 0)
+            isTunnelListVisible.value = true
+    }
+
+    fun onTunnelListStopped() {
+        val remaining = tunnelListUiCount.decrementAndGet().coerceAtLeast(0)
+        if (remaining == 0) {
+            tunnelListUiCount.set(0)
+            isTunnelListVisible.value = false
         }
     }
 
@@ -90,6 +116,13 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun delete(tunnel: ObservableTunnel) = withContext(Dispatchers.Main.immediate) {
+        // Cancel a pending resume before waiting for the operation lock, so
+        // the delete is not stuck behind its DNS retries and the deleted
+        // tunnel cannot come up afterwards. Notification actions take the
+        // same operationMutex (see runNotificationAction), so a resume that
+        // already finished is stopped below and one still queued resolves
+        // to a deleted tunnel afterwards.
+        (getBackend() as? GoBackend)?.requestCancelPendingUp(tunnel.name)
         operationMutex.withLock {
             val originalState = tunnel.state
             val wasLastUsed = tunnel == lastUsedTunnel
@@ -101,13 +134,19 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 val backend = withContext(Dispatchers.IO) { getBackend() }
                 if (originalState == Tunnel.State.UP)
                     withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.DOWN, null) }
-                withContext(Dispatchers.IO) { backend.onTunnelDeleted(tunnel) }
                 try {
                     withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
                 } catch (e: Throwable) {
                     if (originalState == Tunnel.State.UP)
                         withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.UP, tunnel.config) }
                     throw e
+                }
+                // Only clear paused/backend state once the file is really
+                // gone; a failed delete leaves a paused tunnel paused.
+                try {
+                    withContext(Dispatchers.IO) { backend.onTunnelDeleted(tunnel) }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Failed to clear backend state for deleted tunnel ${tunnel.name}", e)
                 }
                 saveState()
             } catch (e: Throwable) {
@@ -138,21 +177,54 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             override fun resolveTunnel(name: String): GoBackend.ResolvedTunnel? {
                 return try {
                     runBlocking {
-                        val list = getTunnels()
-                        val tunnel = list[name] ?: return@runBlocking null
-                        val config = tunnel.getConfigAsync()
+                        // Do not await getTunnels() here: completing it can
+                        // wait for a restore that needs the operation lock
+                        // this notification action already holds. Until the
+                        // list is loaded this is a transient failure and the
+                        // paused state is kept.
+                        if (!haveLoaded)
+                            throw GoBackend.TunnelResolutionException(false, null)
+                        // Not in the list: really deleted, paused state may go.
+                        val tunnel = tunnelMap[name]
+                            ?: throw GoBackend.TunnelResolutionException(true, null)
+                        val config = try {
+                            tunnel.getConfigAsync()
+                        } catch (e: FileNotFoundException) {
+                            // Config file is gone: really deleted.
+                            throw GoBackend.TunnelResolutionException(true, e)
+                        }
                         GoBackend.ResolvedTunnel(tunnel, config)
                     }
+                } catch (e: GoBackend.TunnelResolutionException) {
+                    throw e
                 } catch (e: Throwable) {
+                    // Any other read failure is transient: the caller must
+                    // keep the paused state instead of treating it as deleted.
                     Log.e(TAG, "Failed to resolve tunnel \"$name\"", e)
-                    null
+                    throw GoBackend.TunnelResolutionException(false, e)
                 }
             }
+
+            override fun runNotificationAction(action: Runnable) {
+                // Same lock as delete/edit/state changes from the UI, so a
+                // notification resume/pause/disconnect cannot race them.
+                runBlocking {
+                    operationMutex.withLock { action.run() }
+                }
+            }
+
+            override fun isStatisticsUiActive(): Boolean = isTunnelListVisible.value
 
             override fun onTunnelStateChangedFromNotification(tunnel: Tunnel, newState: Tunnel.State) {
                 applicationScope.launch(Dispatchers.Main.immediate) {
                     if (newState == Tunnel.State.UP && tunnel is ObservableTunnel) {
                         lastUsedTunnel = tunnel
+                        if (pendingConnectedStatus) {
+                            pendingConnectedStatus = false
+                            tunnel.onConnectionStatusChanged(ObservableTunnel.ConnectionStatus.CONNECTED)
+                        }
+                    } else if (newState == Tunnel.State.DOWN) {
+                        pendingConnectedStatus = false
                     }
                     saveState()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -167,11 +239,16 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             }
         })
 
-        // Poll statistics only while the app UI is in the foreground and screen is interactive
+        // Poll statistics only while the tunnel list page is visible (and
+        // the app UI is in the foreground and the screen is interactive).
+        // GoBackend caches the traffic notification's native read, so this
+        // does not read the statistics a second time.
         applicationScope.launch {
             val powerManager = context.getSystemService(PowerManager::class.java)
-            isUiForeground.collectLatest { foreground ->
-                if (!foreground) return@collectLatest
+            combine(isUiForeground, isTunnelListVisible) { foreground, listVisible ->
+                foreground && listVisible
+            }.collectLatest { active ->
+                if (!active) return@collectLatest
                 while (isActive) {
                     try {
                         if (powerManager == null || powerManager.isInteractive) {
@@ -213,6 +290,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                                     ObservableTunnel.ConnectionStatus.CONNECTING
                                 }
                                 activeTunnel.onConnectionStatusChanged(newStatus)
+                            } else if (connected) {
+                                // Fast connect: handshake confirmed before
+                                // the UI processed the UP transition. Keep it
+                                // and apply it when UP is processed instead
+                                // of dropping the connected status.
+                                pendingConnectedStatus = true
                             }
                         }
                     }
@@ -273,10 +356,20 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         operationMutex.withLock {
             tunnel.onConfigChanged(withContext(Dispatchers.IO) {
                 val backend = getBackend()
-                backend.setState(tunnel, tunnel.state, config)
-                val saved = configStore.save(tunnel.name, config)
-                backend.onTunnelConfigUpdated(tunnel, saved)
-                saved
+                if (backend.getState(tunnel) == Tunnel.State.UP) {
+                    backend.setState(tunnel, Tunnel.State.UP, config)
+                    val saved = configStore.save(tunnel.name, config)
+                    backend.onTunnelConfigUpdated(tunnel, saved)
+                    saved
+                } else {
+                    // Down or paused: never call setState(DOWN) here, that
+                    // would silently cancel a pause. Save first, then let
+                    // the backend adopt the fresh config for the paused
+                    // tunnel while its notification stays up.
+                    val saved = configStore.save(tunnel.name, config)
+                    backend.onTunnelConfigUpdated(tunnel, saved)
+                    saved
+                }
             })!!
         }
     }
@@ -322,21 +415,70 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
+        if (state == Tunnel.State.DOWN) {
+            // Stop must not wait behind a pending resume's DNS retries.
+            (getBackend() as? GoBackend)?.requestCancelPendingUp(tunnel.name)
+        }
         operationMutex.withLock {
-            var newState = tunnel.state
-            var throwable: Throwable? = null
-            try {
-                newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
-                if (newState == Tunnel.State.UP)
-                    lastUsedTunnel = tunnel
-            } catch (e: Throwable) {
-                throwable = e
-            }
-            tunnel.onStateChanged(newState)
-            saveState()
-            if (throwable != null)
-                throw throwable
-            newState
+            setTunnelStateLocked(tunnel, state)
+        }
+    }
+
+    // Caller must hold operationMutex.
+    private suspend fun setTunnelStateLocked(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State {
+        var newState = tunnel.state
+        var throwable: Throwable? = null
+        try {
+            newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
+            if (newState == Tunnel.State.UP)
+                lastUsedTunnel = tunnel
+        } catch (e: Throwable) {
+            throwable = e
+        }
+        tunnel.onStateChanged(newState)
+        if (newState == Tunnel.State.UP && pendingConnectedStatus) {
+            pendingConnectedStatus = false
+            tunnel.onConnectionStatusChanged(ObservableTunnel.ConnectionStatus.CONNECTED)
+        } else if (newState == Tunnel.State.DOWN) {
+            pendingConnectedStatus = false
+        }
+        saveState()
+        if (throwable != null)
+            throw throwable
+        return newState
+    }
+
+    /**
+     * Automatic reconnect after a network change. The whole down/wait/up
+     * sequence holds the operation lock, so a Pause tapped meanwhile is
+     * applied right after the reconnect instead of being dropped while the
+     * tunnel is momentarily down, and a tunnel already paused is never
+     * brought back up. Returns false when the reconnect was skipped.
+     */
+    suspend fun reconnectTunnelAfterNetworkChange(
+        tunnel: ObservableTunnel,
+        isNetworkAvailable: () -> Boolean
+    ): Boolean = withContext(Dispatchers.Main.immediate) {
+        operationMutex.withLock {
+            val backend = getBackend()
+            if (tunnel.state != Tunnel.State.UP)
+                return@withLock false
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+                return@withLock false
+            val generation = (backend as? GoBackend)?.getTunnelStateGeneration(tunnel.name)
+            setTunnelStateLocked(tunnel, Tunnel.State.DOWN)
+            delay(500)
+            if (!isNetworkAvailable())
+                return@withLock false
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+                return@withLock false
+            // A stop/delete/disconnect tapped during the wait bumps the
+            // generation; do not bring the tunnel back up ahead of it.
+            if (generation != null && backend is GoBackend
+                    && backend.getTunnelStateGeneration(tunnel.name) != generation)
+                return@withLock false
+            setTunnelStateLocked(tunnel, Tunnel.State.UP)
+            true
         }
     }
 

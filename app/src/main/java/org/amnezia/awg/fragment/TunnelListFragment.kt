@@ -83,11 +83,26 @@ class TunnelListFragment : BaseFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         if (savedInstanceState != null) {
-            val checkedItems = savedInstanceState.getIntegerArrayList(CHECKED_ITEMS)
-            if (checkedItems != null) {
-                for (i in checkedItems) actionModeListener.setItemChecked(i, true)
+            val checkedNames = savedInstanceState.getStringArrayList(CHECKED_ITEMS)
+            if (!checkedNames.isNullOrEmpty()) {
+                lifecycleScope.launch {
+                    val tunnels = Application.getTunnelManager().getTunnels()
+                    for (name in checkedNames)
+                        tunnels[name]?.let { actionModeListener.setItemChecked(it, true) }
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Traffic statistics are only displayed on this list.
+        Application.getTunnelManager().onTunnelListStarted()
+    }
+
+    override fun onStop() {
+        Application.getTunnelManager().onTunnelListStopped()
+        super.onStop()
     }
 
     override fun onCreateView(
@@ -137,7 +152,7 @@ class TunnelListFragment : BaseFragment() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putIntegerArrayList(CHECKED_ITEMS, actionModeListener.getCheckedItems())
+        outState.putStringArrayList(CHECKED_ITEMS, actionModeListener.getCheckedItemNames())
     }
 
     override fun onSelectedTunnelChanged(oldTunnel: ObservableTunnel?, newTunnel: ObservableTunnel?) {
@@ -149,15 +164,26 @@ class TunnelListFragment : BaseFragment() {
         }
     }
 
-    private fun onTunnelDeletionFinished(count: Int, throwable: Throwable?) {
-        val message: String
+    private fun onTunnelDeletionFinished(deletedCount: Int, failedCount: Int, throwable: Throwable?) {
         val ctx = activity ?: Application.get()
-        if (throwable == null) {
-            message = ctx.resources.getQuantityString(R.plurals.delete_success, count, count)
-        } else {
-            val error = ErrorMessages[throwable]
-            message = ctx.resources.getQuantityString(R.plurals.delete_error, count, count, error)
-            Log.e(TAG, message, throwable)
+        val message = when {
+            throwable == null || failedCount == 0 ->
+                ctx.resources.getQuantityString(R.plurals.delete_success, deletedCount, deletedCount)
+
+            deletedCount == 0 -> {
+                val error = ErrorMessages[throwable]
+                Log.e(TAG, "Unable to delete $failedCount tunnel(s): $error", throwable)
+                ctx.resources.getQuantityString(R.plurals.delete_error, failedCount, failedCount, error)
+            }
+
+            else -> {
+                // Partial deletion: report how many actually went away.
+                val error = ErrorMessages[throwable]
+                Log.e(TAG, "Deleted $deletedCount tunnel(s), unable to delete $failedCount: $error", throwable)
+                ctx.resources.getQuantityString(R.plurals.delete_success, deletedCount, deletedCount) +
+                    ". " +
+                    ctx.resources.getQuantityString(R.plurals.delete_error, failedCount, failedCount, error)
+            }
         }
         showSnackbar(message)
     }
@@ -174,15 +200,15 @@ class TunnelListFragment : BaseFragment() {
                     if (actionMode == null) {
                         selectedTunnel = item
                     } else {
-                        actionModeListener.toggleItemChecked(position)
+                        actionModeListener.toggleItemChecked(item)
                     }
                 }
                 binding.root.setOnLongClickListener {
-                    actionModeListener.toggleItemChecked(position)
+                    actionModeListener.toggleItemChecked(item)
                     true
                 }
                 if (actionMode != null)
-                    (binding.root as MultiselectableRelativeLayout).setMultiSelected(actionModeListener.checkedItems.contains(position))
+                    (binding.root as MultiselectableRelativeLayout).setMultiSelected(actionModeListener.checkedItems.contains(item))
                 else
                     (binding.root as MultiselectableRelativeLayout).setSingleSelected(selectedTunnel == item)
             }
@@ -204,11 +230,13 @@ class TunnelListFragment : BaseFragment() {
     }
 
     private inner class ActionModeListener : ActionMode.Callback {
-        val checkedItems: MutableCollection<Int> = HashSet()
+        // Selection holds the tunnels themselves, not row positions, so
+        // list changes (insert/remove/reorder) cannot retarget it.
+        val checkedItems: MutableCollection<ObservableTunnel> = HashSet()
         private var resources: Resources? = null
 
-        fun getCheckedItems(): ArrayList<Int> {
-            return ArrayList(checkedItems)
+        fun getCheckedItemNames(): ArrayList<String> {
+            return ArrayList(checkedItems.map { it.name })
         }
 
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
@@ -224,14 +252,27 @@ class TunnelListFragment : BaseFragment() {
                     activity.lifecycleScope.launch {
                         try {
                             val tunnels = Application.getTunnelManager().getTunnels()
-                            val tunnelsToDelete = ArrayList<ObservableTunnel>()
-                            for (position in copyCheckedItems) {
-                                if (position in 0 until tunnels.size) tunnelsToDelete.add(tunnels[position])
-                            }
-                            val futures = tunnelsToDelete.map { async(SupervisorJob()) { it.deleteAsync() } }
-                            onTunnelDeletionFinished(futures.awaitAll().size, null)
+                            val tunnelsToDelete = copyCheckedItems.filter { tunnels.contains(it) }
+                            val results = tunnelsToDelete.map {
+                                async(SupervisorJob()) {
+                                    try {
+                                        Result.success(it.deleteAsync())
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        Result.failure(e)
+                                    }
+                                }
+                            }.awaitAll()
+                            val deletedCount = results.count { it.isSuccess }
+                            val firstError = results.firstNotNullOfOrNull { it.exceptionOrNull() }
+                            onTunnelDeletionFinished(
+                                deletedCount,
+                                results.size - deletedCount,
+                                firstError
+                            )
                         } catch (e: Throwable) {
-                            onTunnelDeletionFinished(0, e)
+                            onTunnelDeletionFinished(0, copyCheckedItems.size, e)
                         }
                     }
                     checkedItems.clear()
@@ -242,8 +283,8 @@ class TunnelListFragment : BaseFragment() {
                 R.id.menu_action_select_all -> {
                     lifecycleScope.launch {
                         val tunnels = Application.getTunnelManager().getTunnels()
-                        for (i in 0 until tunnels.size) {
-                            setItemChecked(i, true)
+                        for (tunnel in tunnels) {
+                            setItemChecked(tunnel, true)
                         }
                     }
                     true
@@ -279,11 +320,11 @@ class TunnelListFragment : BaseFragment() {
             return false
         }
 
-        fun setItemChecked(position: Int, checked: Boolean) {
+        fun setItemChecked(tunnel: ObservableTunnel, checked: Boolean) {
             if (checked) {
-                checkedItems.add(position)
+                checkedItems.add(tunnel)
             } else {
-                checkedItems.remove(position)
+                checkedItems.remove(tunnel)
             }
             val adapter = if (binding == null) null else binding!!.tunnelList.adapter
             if (actionMode == null && !checkedItems.isEmpty() && activity != null) {
@@ -291,12 +332,15 @@ class TunnelListFragment : BaseFragment() {
             } else if (actionMode != null && checkedItems.isEmpty()) {
                 actionMode!!.finish()
             }
-            adapter?.notifyItemChanged(position)
+            // Resolve the row only for the refresh; identity is the tunnel.
+            val position = binding?.tunnels?.indexOf(tunnel) ?: -1
+            if (position >= 0)
+                adapter?.notifyItemChanged(position)
             updateTitle(actionMode)
         }
 
-        fun toggleItemChecked(position: Int) {
-            setItemChecked(position, !checkedItems.contains(position))
+        fun toggleItemChecked(tunnel: ObservableTunnel) {
+            setItemChecked(tunnel, !checkedItems.contains(tunnel))
         }
 
         private fun updateTitle(mode: ActionMode?) {
