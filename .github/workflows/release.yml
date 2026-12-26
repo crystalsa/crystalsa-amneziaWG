@@ -110,7 +110,7 @@ jobs:
         fi
         echo "Stable debug keystore restored from secret"
         ls -l "${HOME}/.android/debug.keystore"
-        FP="$(keytool -list -v -keystore "${HOME}/.android/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" | tr -d ' :A-F' | cut -c1-16 || true)"
+        FP="$(keytool -list -v -keystore "${HOME}/.android/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" | sed 's/.*SHA256: *//' | tr -d ': ' | cut -c1-16 || true)"
         echo "::notice title=SigningCert::keystore=${FP:-unreadable} size=$(stat -c%s "${HOME}/.android/debug.keystore")"
 
     - name: Build APK
