@@ -29,6 +29,13 @@ import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.ErrorMessages
+import org.amnezia.awg.util.QuantityFormatter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import kotlinx.coroutines.Job
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import org.amnezia.awg.util.UserKnobs
 import org.amnezia.awg.util.applicationScope
 import org.amnezia.awg.config.Config
@@ -70,6 +77,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private var lastLoggedConnected = false
     @Volatile
     private var haveLoaded = false
+    // Handshake watcher for the tunnel currently coming up (one at a time).
+    private var handshakeJob: Job? = null
 
     fun onUiStarted() {
         if (foregroundUiCount.incrementAndGet() > 0)
@@ -527,7 +536,14 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         var newState = tunnel.state
         var throwable: Throwable? = null
         try {
-            newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
+            val config = tunnel.getConfigAsync()
+            if (state == Tunnel.State.UP && tunnel.state != Tunnel.State.UP)
+                logConnectionDetails(tunnel, config)
+            if (state == Tunnel.State.DOWN && tunnel.state == Tunnel.State.UP) {
+                handshakeJob?.cancel()
+                logFinalTraffic(tunnel)
+            }
+            newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, config) }
             if (newState == Tunnel.State.UP)
                 lastUsedTunnel = tunnel
         } catch (e: Throwable) {
@@ -562,7 +578,310 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         )
         if (newState == Tunnel.State.DOWN)
             lastLoggedConnected = false
+        if (newState == Tunnel.State.UP && state == Tunnel.State.UP)
+            watchHandshake(tunnel)
         return newState
+    }
+
+
+    private fun networkTypeName(): String {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            when {
+                caps == null -> context.getString(R.string.log_network_unknown)
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+                    context.getString(R.string.log_network_wifi)
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                    context.getString(R.string.log_network_cellular)
+                else -> context.getString(R.string.log_network_unknown)
+            }
+        } catch (_: Throwable) {
+            context.getString(R.string.log_network_unknown)
+        }
+    }
+
+    private fun obfuscationSummary(config: Config): String {
+        val i = config.getInterface()
+        val parts = mutableListOf<String>()
+        if (i.junkPacketCount.isPresent) parts += "Jc"
+        if (i.junkPacketMinSize.isPresent) parts += "Jmin"
+        if (i.junkPacketMaxSize.isPresent) parts += "Jmax"
+        if (i.initPacketJunkSize.isPresent) parts += "S1"
+        if (i.responsePacketJunkSize.isPresent) parts += "S2"
+        if (i.cookieReplyPacketJunkSize.isPresent) parts += "S3"
+        if (i.transportPacketJunkSize.isPresent) parts += "S4"
+        if (i.initPacketMagicHeader.isPresent) parts += "H1"
+        if (i.responsePacketMagicHeader.isPresent) parts += "H2"
+        if (i.underloadPacketMagicHeader.isPresent) parts += "H3"
+        if (i.transportPacketMagicHeader.isPresent) parts += "H4"
+        if (i.specialJunkI1.isPresent) parts += "I1"
+        if (i.specialJunkI2.isPresent) parts += "I2"
+        if (i.specialJunkI3.isPresent) parts += "I3"
+        if (i.specialJunkI4.isPresent) parts += "I4"
+        if (i.specialJunkI5.isPresent) parts += "I5"
+        return if (parts.isEmpty()) context.getString(R.string.log_detail_none)
+        else parts.joinToString(" ")
+    }
+
+    /** Endpoint/network/MTU/obfuscation + DNS result, logged before turning on. */
+    private suspend fun logConnectionDetails(tunnel: ObservableTunnel, config: Config) {
+        val peer = config.peers.firstOrNull()
+        val endpoint = peer?.endpoint?.orElse(null)
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            context.getString(
+                R.string.log_detail_endpoint,
+                endpoint?.let { "${it.host}:${it.port}" } ?: "—",
+                networkTypeName(),
+                config.getInterface().mtu.map { it.toString() }.orElse("1280")
+            )
+        )
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            context.getString(R.string.log_detail_obfuscation, obfuscationSummary(config))
+        )
+        if (endpoint == null) return
+        val host = endpoint.host
+        withContext(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            try {
+                val addresses = InetAddress.getAllByName(host)
+                val elapsed = System.currentTimeMillis() - started
+                val first = addresses.firstOrNull()?.hostAddress ?: host
+                if (first == host) {
+                    AppLog.info(
+                        AppLog.Category.CONNECTION,
+                        context.getString(R.string.log_dns_ip, host)
+                    )
+                } else {
+                    AppLog.info(
+                        AppLog.Category.CONNECTION,
+                        context.getString(R.string.log_dns_ok, host, first, elapsed)
+                    )
+                }
+            } catch (e: Throwable) {
+                AppLog.error(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_dns_failed, host,
+                        e.message ?: e.javaClass.simpleName
+                    )
+                )
+            }
+        }
+    }
+
+    private fun handshakeAgeText(stats: Statistics): String {
+        val latest = stats.peers().maxOfOrNull {
+            stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
+        } ?: 0L
+        if (latest <= 0L)
+            return context.getString(R.string.log_handshake_age_never)
+        val ageSec = ((System.currentTimeMillis() - latest) / 1000).coerceAtLeast(0)
+        return context.getString(R.string.log_handshake_age, ageSec)
+    }
+
+    private suspend fun logFinalTraffic(tunnel: ObservableTunnel) {
+        try {
+            val stats = withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+            if (stats.totalRx() > 0 || stats.totalTx() > 0) {
+                AppLog.info(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_traffic_final, tunnel.name,
+                        QuantityFormatter.formatBytes(stats.totalRx()),
+                        QuantityFormatter.formatBytes(stats.totalTx()),
+                        handshakeAgeText(stats)
+                    )
+                )
+            }
+        } catch (_: Throwable) { }
+    }
+
+    /**
+     * Watches native statistics after turn-on: logs handshake completion
+     * time, and warns (at 15/45/90 s, not spamming) when no handshake
+     * arrives, with the likely causes.
+     */
+    private fun watchHandshake(tunnel: ObservableTunnel) {
+        handshakeJob?.cancel()
+        AppLog.info(
+            AppLog.Category.CONNECTION,
+            context.getString(R.string.log_handshake_waiting, tunnel.name)
+        )
+        val startedAt = System.currentTimeMillis()
+        handshakeJob = applicationScope.launch {
+            val warnAtSec = listOf(15L, 45L, 90L)
+            var nextWarn = 0
+            var zeroRxWarned = false
+            while (isActive) {
+                delay(2000)
+                if (tunnel.state != Tunnel.State.UP) return@launch
+                val stats = try {
+                    withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+                } catch (_: Throwable) {
+                    return@launch
+                }
+                val elapsedSec = (System.currentTimeMillis() - startedAt) / 1000
+                val latest = stats.peers().maxOfOrNull {
+                    stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
+                } ?: 0L
+                if (latest > 0L) {
+                    val tookSec = String.format(
+                        java.util.Locale.US, "%.1f",
+                        (latest - startedAt).coerceAtLeast(0) / 1000.0
+                    )
+                    AppLog.info(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_handshake_ok, tunnel.name, tookSec,
+                            QuantityFormatter.formatBytes(stats.totalRx()),
+                            QuantityFormatter.formatBytes(stats.totalTx())
+                        )
+                    )
+                    return@launch
+                }
+                if (!zeroRxWarned && elapsedSec >= 30 &&
+                    stats.totalTx() > 0 && stats.totalRx() == 0L
+                ) {
+                    zeroRxWarned = true
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_zero_rx, tunnel.name,
+                            QuantityFormatter.formatBytes(stats.totalTx())
+                        )
+                    )
+                }
+                if (nextWarn < warnAtSec.size && elapsedSec >= warnAtSec[nextWarn]) {
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_handshake_timeout, tunnel.name, elapsedSec
+                        )
+                    )
+                    nextWarn++
+                    if (nextWarn >= warnAtSec.size) return@launch
+                }
+            }
+        }
+    }
+
+    data class DiagnoseStep(val ok: Boolean?, val text: String)
+
+    /** Step-by-step connection diagnosis; honest about untestable steps. */
+    suspend fun diagnose(tunnel: ObservableTunnel): List<DiagnoseStep> {
+        val steps = mutableListOf<DiagnoseStep>()
+        val config = try {
+            tunnel.getConfigAsync()
+        } catch (e: Throwable) {
+            steps += DiagnoseStep(false, context.getString(R.string.diag_config_failed, ErrorMessages[e]))
+            return steps
+        }
+        val endpoint = config.peers.firstOrNull()?.endpoint?.orElse(null)
+        if (endpoint == null) {
+            steps += DiagnoseStep(false, context.getString(R.string.diag_no_endpoint))
+            return steps
+        }
+        steps += DiagnoseStep(
+            true,
+            context.getString(R.string.diag_config_ok, "${endpoint.host}:${endpoint.port}")
+        )
+        var resolved: InetAddress? = null
+        withContext(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
+            try {
+                resolved = InetAddress.getAllByName(endpoint.host).firstOrNull()
+                steps += DiagnoseStep(
+                    true,
+                    context.getString(
+                        R.string.diag_dns_ok,
+                        resolved?.hostAddress ?: endpoint.host,
+                        System.currentTimeMillis() - started
+                    )
+                )
+            } catch (e: Throwable) {
+                steps += DiagnoseStep(
+                    false,
+                    context.getString(
+                        R.string.diag_dns_failed,
+                        e.message ?: e.javaClass.simpleName
+                    )
+                )
+            }
+            val target = resolved
+            if (target != null) {
+                try {
+                    DatagramSocket().use { socket ->
+                        socket.soTimeout = 2000
+                        val payload = byteArrayOf(0)
+                        socket.send(DatagramPacket(payload, payload.size, target, endpoint.port))
+                    }
+                    steps += DiagnoseStep(
+                        null,
+                        context.getString(
+                            R.string.diag_udp_sent, "${endpoint.host}:${endpoint.port}"
+                        )
+                    )
+                } catch (e: Throwable) {
+                    steps += DiagnoseStep(
+                        false,
+                        context.getString(
+                            R.string.diag_udp_failed,
+                            e.message ?: e.javaClass.simpleName
+                        )
+                    )
+                }
+            }
+        }
+        if (tunnel.state != Tunnel.State.UP) {
+            steps += DiagnoseStep(null, context.getString(R.string.diag_not_testable))
+            return steps
+        }
+        val stats = try {
+            withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+        } catch (_: Throwable) {
+            null
+        }
+        if (stats == null) {
+            steps += DiagnoseStep(null, context.getString(R.string.diag_not_testable))
+            return steps
+        }
+        val latest = stats.peers().maxOfOrNull {
+            stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
+        } ?: 0L
+        if (latest > 0L) {
+            steps += DiagnoseStep(
+                true,
+                context.getString(
+                    R.string.diag_handshake_ok, handshakeAgeText(stats),
+                    QuantityFormatter.formatBytes(stats.totalRx()),
+                    QuantityFormatter.formatBytes(stats.totalTx())
+                )
+            )
+        } else {
+            steps += DiagnoseStep(false, context.getString(R.string.diag_handshake_none))
+        }
+        if (stats.totalRx() > 0) {
+            steps += DiagnoseStep(
+                true,
+                context.getString(
+                    R.string.diag_traffic_ok,
+                    QuantityFormatter.formatBytes(stats.totalRx()),
+                    QuantityFormatter.formatBytes(stats.totalTx())
+                )
+            )
+        } else if (stats.totalTx() > 0) {
+            steps += DiagnoseStep(
+                false,
+                context.getString(
+                    R.string.diag_traffic_zero_rx,
+                    QuantityFormatter.formatBytes(stats.totalTx())
+                )
+            )
+        }
+        return steps
     }
 
     /**

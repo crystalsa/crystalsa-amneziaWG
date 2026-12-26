@@ -36,6 +36,8 @@ import org.amnezia.awg.databinding.LogViewerActivityBinding
 import org.amnezia.awg.util.AppLog
 import org.amnezia.awg.util.DownloadsFileSaver
 import org.amnezia.awg.util.ErrorMessages
+import org.amnezia.awg.Application.Companion.getTunnelManager
+import org.amnezia.awg.backend.Tunnel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,6 +55,8 @@ class LogViewerActivity : AppCompatActivity() {
     private lateinit var logAdapter: LogEntryAdapter
     private var saveButton: MenuItem? = null
     private var filter: AppLog.Level? = null
+    private var technicalOnly = false
+    private var technicalLoaded = false
 
     private val infoColor by lazy { ResourcesCompat.getColor(resources, R.color.info_tag_color, theme) }
     private val warningColor by lazy { ResourcesCompat.getColor(resources, R.color.warning_tag_color, theme) }
@@ -78,13 +82,19 @@ class LogViewerActivity : AppCompatActivity() {
         }
 
         binding.logFilterGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            technicalOnly = checkedIds.firstOrNull() == R.id.log_filter_technical
             filter = when (checkedIds.firstOrNull()) {
                 R.id.log_filter_errors -> AppLog.Level.ERROR
                 R.id.log_filter_warnings -> AppLog.Level.WARN
                 else -> null
             }
+            if (technicalOnly && !technicalLoaded) {
+                technicalLoaded = true
+                lifecycleScope.launch { loadTechnicalLog() }
+            }
             refresh()
         }
+        binding.logDiagnoseButton.setOnClickListener { runDiagnose() }
         binding.logCopyButton.setOnClickListener { copyLog() }
         binding.logShareButton.setOnClickListener { shareLog() }
         binding.logClearButton.setOnClickListener { confirmClear() }
@@ -129,7 +139,11 @@ class LogViewerActivity : AppCompatActivity() {
     private fun filteredEntries(): List<AppLog.Entry> {
         val all = AppLog.snapshot()
         val selected = filter
-        val visible = if (selected == null) all else all.filter { it.level == selected }
+        val visible = when {
+            technicalOnly -> all.filter { it.category == AppLog.Category.TECHNICAL }
+            selected == null -> all.filter { it.category != AppLog.Category.TECHNICAL }
+            else -> all.filter { it.level == selected && it.category != AppLog.Category.TECHNICAL }
+        }
         return visible.asReversed()
     }
 
@@ -200,6 +214,57 @@ class LogViewerActivity : AppCompatActivity() {
         ).show()
     }
 
+    /**
+     * Raw native/engine lines from this app's own logcat (own pid only,
+     * which Android allows without extra permissions), shown under the
+     * technical filter and hidden by default.
+     */
+    private suspend fun loadTechnicalLog() {
+        withContext(Dispatchers.IO) {
+            try {
+                val process = ProcessBuilder(
+                    "logcat", "-d", "--pid=${android.os.Process.myPid()}", "-t", "300"
+                ).redirectErrorStream(true).start()
+                val lines = process.inputStream.bufferedReader().readLines()
+                process.waitFor()
+                for (line in lines) {
+                    if (line.isNotBlank() && !line.contains("AmneziaWG/AppLog"))
+                        AppLog.technical(line.trim())
+                }
+            } catch (_: Throwable) { }
+        }
+        refresh()
+    }
+
+    private fun runDiagnose() {
+        lifecycleScope.launch {
+            val manager = getTunnelManager()
+            val tunnels = manager.getTunnels()
+            val tunnel = tunnels.firstOrNull { it.state == Tunnel.State.UP }
+                ?: manager.lastUsedTunnel
+                ?: tunnels.firstOrNull()
+            if (tunnel == null) {
+                Snackbar.make(binding.root, R.string.log_diagnose_no_tunnel, Snackbar.LENGTH_SHORT).show()
+                return@launch
+            }
+            val steps = manager.diagnose(tunnel)
+            for (step in steps) {
+                AppLog.info(
+                    AppLog.Category.CONNECTION,
+                    (when (step.ok) { true -> "✓ "; false -> "✗ "; null -> "– " }) + step.text
+                )
+            }
+            val message = steps.joinToString("\n") { step ->
+                (when (step.ok) { true -> "✓ "; false -> "✗ "; null -> "– " }) + step.text
+            }
+            MaterialAlertDialogBuilder(this@LogViewerActivity)
+                .setTitle(getString(R.string.log_diagnose_title, tunnel.name))
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        }
+    }
+
     private fun levelName(level: AppLog.Level): String = getString(
         when (level) {
             AppLog.Level.INFO -> R.string.log_level_info
@@ -215,6 +280,7 @@ class LogViewerActivity : AppCompatActivity() {
             AppLog.Category.NOTIFICATION -> R.string.log_category_notification
             AppLog.Category.EDITOR -> R.string.log_category_editor
             AppLog.Category.SYSTEM -> R.string.log_category_system
+            AppLog.Category.TECHNICAL -> R.string.log_category_technical
         }
     )
 

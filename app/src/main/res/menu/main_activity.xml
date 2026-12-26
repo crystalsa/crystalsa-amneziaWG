@@ -7,7 +7,7 @@
         android:icon="@drawable/ic_settings"
         android:orderInCategory="1000"
         android:title="@string/settings"
-        app:showAsAction="always" />
+        app:showAsAction="never" />
     <item
         android:id="@+id/menu_log"
         android:orderInCategory="900"

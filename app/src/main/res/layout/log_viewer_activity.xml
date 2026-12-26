@@ -50,6 +50,13 @@
                         android:text="@string/log_filter_errors" />
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/log_filter_technical"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/log_filter_technical" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/log_filter_warnings"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
@@ -70,6 +77,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/log_diagnose_button"
+                    style="@style/Widget.Material3.Button.Button"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:text="@string/log_diagnose" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/log_copy_button"

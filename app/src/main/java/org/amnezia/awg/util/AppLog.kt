@@ -27,7 +27,7 @@ import java.util.concurrent.Executors
 object AppLog {
     enum class Level { INFO, WARN, ERROR }
 
-    enum class Category { CONNECTION, TUNNEL, NOTIFICATION, EDITOR, SYSTEM }
+    enum class Category { CONNECTION, TUNNEL, NOTIFICATION, EDITOR, SYSTEM, TECHNICAL }
 
     data class Entry(
         val timeMillis: Long,
@@ -81,6 +81,18 @@ object AppLog {
     }
 
     fun info(category: Category, message: String) = add(Level.INFO, category, message)
+
+    /** Raw native/logcat line; stored like other entries but not echoed to logcat. */
+    fun technical(message: String) {
+        val entry = Entry(System.currentTimeMillis(), Level.INFO, Category.TECHNICAL, sanitize(message))
+        synchronized(lock) {
+            if (entries.size >= MAX_ENTRIES)
+                entries.pollFirst()
+            entries.addLast(entry)
+        }
+        appendToFile(entry)
+        notifyListeners()
+    }
 
     fun warn(category: Category, message: String) = add(Level.WARN, category, message)
 
