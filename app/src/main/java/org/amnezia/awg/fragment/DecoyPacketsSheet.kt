@@ -49,9 +49,12 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     private var saveNameInput: EditText? = null
     private var restoredSaveName: String? = null
     private var autoTestJob: Job? = null
+    private var savedSetsDialogShowing = false
+    private var vpnPermissionPending = false
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            vpnPermissionPending = false
             if (result.resultCode == Activity.RESULT_OK)
                 startAutoTest()
         }
@@ -84,6 +87,10 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     }
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View? {
+        // A rotation cancels the test job; the recreated sheet must not
+        // stay non-cancelable with no test running.
+        if (autoTestJob?.isActive != true)
+            isCancelable = true
         val view = inflater.inflate(R.layout.decoy_packets_bottom_sheet, container, false)
         val preview = view.findViewById<TextView>(R.id.decoy_preview)
         fun showPreview() {
@@ -153,7 +160,7 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
 
 
     private fun onAutoTestClicked() {
-        if (autoTestJob?.isActive == true) return
+        if (autoTestJob?.isActive == true || vpnPermissionPending) return
         val tunnelName = arguments?.getString(ARG_TUNNEL_NAME)
         if (tunnelName.isNullOrEmpty()) {
             Toast.makeText(requireContext(), R.string.decoy_auto_test_no_tunnel, Toast.LENGTH_LONG).show()
@@ -165,8 +172,10 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
         } catch (_: Throwable) {
             null
         }
-        if (prepareIntent != null)
+        if (prepareIntent != null) {
+            vpnPermissionPending = true
             vpnPermissionLauncher.launch(prepareIntent)
+        }
         else
             startAutoTest()
     }
@@ -181,6 +190,8 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
         progress.visibility = View.VISIBLE
         cancelButton.visibility = View.VISIBLE
         testButton.isEnabled = false
+        // Nothing else may change the set or dismiss the sheet mid-test.
+        setControlsEnabled(root, false)
         isCancelable = false
         autoTestJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
@@ -200,7 +211,22 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
                 progress.visibility = View.GONE
                 cancelButton.visibility = View.GONE
                 testButton.isEnabled = true
+                setControlsEnabled(root, true)
                 isCancelable = true
+            }
+        }
+    }
+
+    private fun setControlsEnabled(root: View, enabled: Boolean) {
+        for (id in listOf(
+            R.id.decoy_family_group, R.id.decoy_regenerate, R.id.decoy_apply,
+            R.id.decoy_save_set, R.id.decoy_my_sets
+        )) {
+            val control = root.findViewById<View>(id) ?: continue
+            control.isEnabled = enabled
+            if (control is ViewGroup) {
+                for (i in 0 until control.childCount)
+                    control.getChildAt(i).isEnabled = enabled
             }
         }
     }
@@ -315,7 +341,7 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
             if (sets.length() >= MAX_SAVED_SETS) {
                 Toast.makeText(
                     requireContext(),
-                    "Maximum of $MAX_SAVED_SETS saved sets reached",
+                    getString(R.string.decoy_saved_sets_full, MAX_SAVED_SETS),
                     Toast.LENGTH_SHORT
                 ).show()
                 return false
@@ -326,6 +352,7 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     }
 
     private fun showSavedSets(onLoaded: () -> Unit) {
+        if (savedSetsDialogShowing) return
         val ctx = requireContext()
         val sets = savedSets()
         if (sets.length() == 0) {
@@ -404,6 +431,8 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
                     .show()
             }
             .create()
+        savedSetsDialogShowing = true
+        dialog.setOnDismissListener { savedSetsDialogShowing = false }
         dialog.show()
     }
 

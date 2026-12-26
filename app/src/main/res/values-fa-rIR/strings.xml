@@ -239,7 +239,7 @@
     <string name="biometric_auth_error_reason">شکست در تایید هویت: %s</string>
     <string name="decoy_packets_title">پکت‌های فریب I1 تا I5</string>
     <string name="decoy_packets_subtitle">قالب آماده انتخاب کن یا ست تازه بساز</string>
-    <string name="decoy_family_stun">تماس تصویری</string>
+    <string name="decoy_family_stun">تماس تصویری (STUN)</string>
     <string name="decoy_family_random">تصادفی</string>
     <string name="decoy_regenerate">ست تازه بساز</string>
     <string name="decoy_apply">اعمال روی کانفیگ</string>
@@ -358,7 +358,12 @@
     <string name="diag_udp_failed">ارسال UDP ناموفق بود: %1$s</string>
     <string name="diag_handshake_ok">هندشیک انجام شده، آخرین آن %1$s (↓ %2$s · ↑ %3$s)</string>
     <string name="diag_handshake_none">تونل روشن است ولی هنوز هندشیک نشده — سرور پاسخ نمی‌دهد</string>
+    <string name="diag_handshake_stale">آخرین هندشیک قدیمی است (%1$s) — اتصال شاید مرده باشد</string>
     <string name="diag_not_testable">وقتی تونل خاموش است قابل تست نیست</string>
     <string name="diag_traffic_ok">ترافیک در جریان است: ↓ %1$s · ↑ %2$s</string>
     <string name="diag_traffic_zero_rx">%1$s فرستاده شده، چیزی دریافت نشده</string>
+    <string name="decoy_saved_sets_full">حداکثر %1$d ست ذخیره‌شده پر شده است</string>
+    <string name="decoy_auto_test_interrupted">تست متوقف شد: تونل متوقف یا حذف شد</string>
+    <string name="log_decoy_test_interrupted">تست پکت فریب %1$s با دخالت کاربر متوقف شد</string>
+    <string name="log_decoy_test_restored_after_death">پکت‌های فریب اصلی %1$s بعد از تست ناتمام برگردانده شد</string>
 </resources>

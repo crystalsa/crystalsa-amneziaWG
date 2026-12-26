@@ -42,6 +42,7 @@ object AppLog {
 
     private const val TAG = "AmneziaWG/AppLog"
     private const val MAX_ENTRIES = 2000
+    private const val MAX_TECHNICAL_ENTRIES = 300
     private const val MAX_MESSAGE_LENGTH = 500
     private const val MAX_FILE_BYTES = 512L * 1024L
     private const val FILE_NAME = "app-log.txt"
@@ -58,6 +59,11 @@ object AppLog {
 
     @Volatile
     private var initialized = false
+
+    // Bumped on clear(); queued file writes from before the clear are
+    // dropped instead of resurrecting cleared lines after a restart.
+    @Volatile
+    private var generation = 0L
 
     /** Loads the persisted tail of the log. Safe to call more than once. */
     fun init(context: Context) {
@@ -82,15 +88,22 @@ object AppLog {
 
     fun info(category: Category, message: String) = add(Level.INFO, category, message)
 
-    /** Raw native/logcat line; stored like other entries but not echoed to logcat. */
-    fun technical(message: String) {
-        val entry = Entry(System.currentTimeMillis(), Level.INFO, Category.TECHNICAL, sanitize(message))
+    /**
+     * Raw native/logcat lines, replaced as a batch: not persisted, not
+     * echoed to logcat, capped, and one listener notification for the
+     * whole batch. Re-loading replaces the previous batch instead of
+     * duplicating it and evicting the real log.
+     */
+    fun replaceTechnical(messages: List<String>) {
+        val now = System.currentTimeMillis()
         synchronized(lock) {
-            if (entries.size >= MAX_ENTRIES)
-                entries.pollFirst()
-            entries.addLast(entry)
+            entries.removeAll { it.category == Category.TECHNICAL }
+            for (message in messages.takeLast(MAX_TECHNICAL_ENTRIES)) {
+                if (entries.size >= MAX_ENTRIES)
+                    entries.pollFirst()
+                entries.addLast(Entry(now, Level.INFO, Category.TECHNICAL, sanitize(message)))
+            }
         }
-        appendToFile(entry)
         notifyListeners()
     }
 
@@ -118,6 +131,7 @@ object AppLog {
     fun snapshot(): List<Entry> = synchronized(lock) { ArrayList(entries) }
 
     fun clear() {
+        generation++
         synchronized(lock) { entries.clear() }
         val file = logFile
         if (file != null) {
@@ -154,10 +168,16 @@ object AppLog {
      * Human-readable plain text of the whole log (oldest first), for copy,
      * share and save. [levelName] and [categoryName] localize the labels.
      */
-    fun exportText(levelName: (Level) -> String, categoryName: (Category) -> String): String {
+    fun exportText(
+        levelName: (Level) -> String,
+        categoryName: (Category) -> String,
+        maxEntries: Int = Int.MAX_VALUE
+    ): String {
         val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         val builder = StringBuilder()
-        for (entry in snapshot()) {
+        // Technical raw lines are view-only; exports stay the clean log.
+        val visible = snapshot().filter { it.category != Category.TECHNICAL }
+        for (entry in visible.takeLast(maxEntries)) {
             builder.append(formatter.format(Date(entry.timeMillis)))
                 .append("  [").append(levelName(entry.level)).append("]  [")
                 .append(categoryName(entry.category)).append("]  ")
@@ -168,7 +188,9 @@ object AppLog {
 
     private fun appendToFile(entry: Entry) {
         val file = logFile ?: return
+        val entryGeneration = generation
         fileExecutor.execute {
+            if (entryGeneration != generation) return@execute
             try {
                 if (file.exists() && file.length() > MAX_FILE_BYTES) {
                     // Rotate: keep only the newest half of the in-memory log.

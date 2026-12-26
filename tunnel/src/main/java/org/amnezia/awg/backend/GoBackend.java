@@ -160,11 +160,17 @@ public final class GoBackend implements Backend {
             final TunnelControlDelegate delegate = controlDelegate;
             if (delegate != null) {
                 try {
-                    if (delegate.resolveTunnel(persistedPaused) != null)
+                    if (delegate.resolveTunnel(persistedPaused) != null) {
+                        // Valid pause, but its notification may be gone
+                        // (process death, notifications toggled): republish.
+                        requestShowPausedNotification(context, persistedPaused);
                         return;
+                    }
                 } catch (final TunnelResolutionException e) {
-                    if (!e.isTunnelDeleted())
+                    if (!e.isTunnelDeleted()) {
+                        requestShowPausedNotification(context, persistedPaused);
                         return;
+                    }
                 } catch (final RuntimeException e) {
                     Log.w(TAG, "Unable to verify paused tunnel; keeping paused state", e);
                     return;
@@ -175,6 +181,19 @@ public final class GoBackend implements Backend {
         final NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager != null)
             manager.cancel(VpnService.TRAFFIC_NOTIFICATION_ID);
+    }
+
+    /** Starts the service just to (re)post the paused notification, e.g.
+     *  after process death or a rename while the service was not running. */
+    static void requestShowPausedNotification(final Context context, final String tunnelName) {
+        try {
+            final Intent intent = new Intent(context, VpnService.class)
+                    .setAction(VpnService.ACTION_SHOW_PAUSED)
+                    .putExtra(VpnService.EXTRA_TUNNEL_NAME, tunnelName);
+            context.startService(intent);
+        } catch (final Exception e) {
+            Log.w(TAG, "Unable to republish paused notification", e);
+        }
     }
 
     @Nullable
@@ -188,9 +207,9 @@ public final class GoBackend implements Backend {
         final SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VPN_STATE, Context.MODE_PRIVATE);
         if (name == null)
-            prefs.edit().remove(KEY_PAUSED_TUNNEL_NAME).apply();
+            prefs.edit().remove(KEY_PAUSED_TUNNEL_NAME).commit();
         else
-            prefs.edit().putString(KEY_PAUSED_TUNNEL_NAME, name).apply();
+            prefs.edit().putString(KEY_PAUSED_TUNNEL_NAME, name).commit();
     }
 
     private long generationFor(final String tunnelName) {
@@ -325,6 +344,10 @@ public final class GoBackend implements Backend {
         // Serialized so concurrent pollers cannot both do the native read;
         // the second one rechecks the cache once it gets the lock.
         synchronized (statisticsLock) {
+            // Recheck under the lock: the tunnel may have been stopped and
+            // another brought up (reusing the handle) while we waited.
+            if (tunnel != currentTunnel || handle != currentTunnelHandle)
+                return stats;
             if (!forceFresh && cachedStatistics != null && cachedStatisticsTunnel == tunnel
                     && cachedStatisticsHandle == handle
                     && SystemClock.elapsedRealtime() - cachedStatisticsAtMs < STATISTICS_CACHE_TTL_MS)
@@ -477,9 +500,15 @@ public final class GoBackend implements Backend {
                 pausedTunnelName = tunnel.getName();
                 setPersistedPausedTunnelName(context, pausedTunnelName);
                 if (currentTunnel == null) {
-                    try {
-                        vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
-                    } catch (final Exception ignored) { }
+                    if (vpnService.isDone()) {
+                        try {
+                            vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
+                        } catch (final Exception ignored) { }
+                    } else {
+                        // Service died with the process: the old notification
+                        // still carries the old name and dead buttons.
+                        requestShowPausedNotification(context, tunnel.getName());
+                    }
                 }
             }
         }
@@ -498,10 +527,14 @@ public final class GoBackend implements Backend {
                 pausedTunnelName = tunnel.getName();
                 pausedConfig = newConfig;
                 setPersistedPausedTunnelName(context, pausedTunnelName);
-                if (currentTunnel == null && vpnService.isDone()) {
-                    try {
-                        vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
-                    } catch (final Exception ignored) { }
+                if (currentTunnel == null) {
+                    if (vpnService.isDone()) {
+                        try {
+                            vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
+                        } catch (final Exception ignored) { }
+                    } else {
+                        requestShowPausedNotification(context, tunnel.getName());
+                    }
                 }
             }
         }
@@ -532,8 +565,7 @@ public final class GoBackend implements Backend {
         final Thread thread = new Thread(() -> {
             final long deadline = SystemClock.elapsedRealtime() + STATUS_JOB_TIMEOUT_MS;
             try {
-                while (!Thread.currentThread().isInterrupted()
-                        && SystemClock.elapsedRealtime() < deadline) {
+                while (!Thread.currentThread().isInterrupted()) {
                     if (targetTunnel == null || targetTunnel != currentTunnel)
                         break;
                     final long lastHandshake = getLastHandshake(targetTunnel);
@@ -558,10 +590,11 @@ public final class GoBackend implements Backend {
                     // 0 (no handshake yet) and -1/-2 (read error): retry
                     // until the deadline instead of polling forever.
                     final long remaining = deadline - SystemClock.elapsedRealtime();
-                    if (remaining <= 0)
-                        break;
                     try {
-                        Thread.sleep(Math.min(1000L, remaining));
+                        // Past the deadline keep checking slowly: a very
+                        // late handshake must still flip the UI to
+                        // connected instead of leaving it connecting.
+                        Thread.sleep(remaining > 0 ? Math.min(1000L, remaining) : 10_000L);
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                         break;
@@ -636,7 +669,7 @@ public final class GoBackend implements Backend {
                 } catch (final Exception e) {
                     // Do not resurrect the previous tunnel after a user
                     // stop/delete cancelled this activation.
-                    if (originalTunnel != null && originalTunnel != tunnel
+                    if (originalTunnel != null
                             && !(e instanceof InterruptedException)
                             && generationFor(originalTunnel.getName()) == originalGeneration) {
                         try {
@@ -1071,6 +1104,10 @@ public final class GoBackend implements Backend {
     }
 
     void disconnectCurrentTunnel(@Nullable final String expectedName) {
+        disconnectCurrentTunnel(expectedName, -1L);
+    }
+
+    void disconnectCurrentTunnel(@Nullable final String expectedName, final long generation) {
         synchronized (stateLock) {
             final Tunnel tunnel = currentTunnel;
             final Tunnel paused = pausedTunnel;
@@ -1078,6 +1115,12 @@ public final class GoBackend implements Backend {
                     : pausedTunnelName != null ? pausedTunnelName
                     : getPersistedPausedTunnelName(context);
             if (expectedName != null && targetName != null && !expectedName.equals(targetName))
+                return;
+            // Stale disconnect: an explicit user turn-on after the tap
+            // bumped the generation again; do not kill the fresh tunnel.
+            // (The tap itself bumped it once, hence generation + 1.)
+            if (generation != -1L && targetName != null
+                    && generationFor(targetName) != generation + 1)
                 return;
             if (targetName != null)
                 bumpGeneration(targetName);
@@ -1165,7 +1208,10 @@ public final class GoBackend implements Backend {
                         }
                         if (Thread.currentThread().isInterrupted() || sessionId != trafficSessionId.get())
                             break;
-                        // Reset baseline after screen wakes so spike isn't skewed
+                        // Reset baseline after screen wakes so spike isn't skewed;
+                        // also republish, in case notifications were toggled
+                        // off/on while the screen was off.
+                        hasShownNotification = false;
                         prevRx = -1;
                         prevTx = -1;
                         prevTime = SystemClock.elapsedRealtime();
@@ -1494,6 +1540,7 @@ public final class GoBackend implements Backend {
         static final String ACTION_PAUSE = "org.amnezia.awg.action.PAUSE_TUNNEL";
         static final String ACTION_RESUME = "org.amnezia.awg.action.RESUME_TUNNEL";
         static final String ACTION_DISCONNECT = "org.amnezia.awg.action.DISCONNECT_TUNNEL";
+        static final String ACTION_SHOW_PAUSED = "org.amnezia.awg.action.SHOW_PAUSED";
         private static final String EXTRA_TUNNEL_NAME = "tunnel_name";
         private static final String EXTRA_GENERATION = "generation";
 
@@ -1576,7 +1623,12 @@ public final class GoBackend implements Backend {
             else
                 setPersistedPausedTunnelName(this, null);
             cancelTrafficNotification();
-            vpnService = vpnService.newIncompleteFuture();
+            // Only clear the future if it still points at this instance;
+            // a newer service may already have completed it.
+            try {
+                if (vpnService.isDone() && vpnService.get(0, TimeUnit.NANOSECONDS) == this)
+                    vpnService = vpnService.newIncompleteFuture();
+            } catch (final Exception ignored) { }
             super.onDestroy();
         }
 
@@ -1584,6 +1636,14 @@ public final class GoBackend implements Backend {
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
             vpnService.complete(this);
             final String action = intent == null ? null : intent.getAction();
+            if (ACTION_SHOW_PAUSED.equals(action)) {
+                if (owner == null)
+                    owner = activeInstance;
+                final String pausedName = intent.getStringExtra(EXTRA_TUNNEL_NAME);
+                if (pausedName != null)
+                    showPausedNotification(pausedName, null);
+                return START_STICKY;
+            }
             if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action) || ACTION_DISCONNECT.equals(action)) {
                 final String tunnelName = intent.getStringExtra(EXTRA_TUNNEL_NAME);
                 final long generation = intent.getLongExtra(EXTRA_GENERATION, -1L);
@@ -1635,7 +1695,7 @@ public final class GoBackend implements Backend {
                 } else if (ACTION_RESUME.equals(action)) {
                     targetBackend.resumePausedTunnel(tunnelName, generation);
                 } else {
-                    targetBackend.disconnectCurrentTunnel(tunnelName);
+                    targetBackend.disconnectCurrentTunnel(tunnelName, generation);
                 }
             };
             final TunnelControlDelegate delegate = controlDelegate;

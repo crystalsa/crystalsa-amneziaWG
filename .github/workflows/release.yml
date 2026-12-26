@@ -39,7 +39,7 @@ jobs:
         VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        if [[ ! "${VERSION}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        if [[ ! "${VERSION}" =~ ^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
           echo "::error::Invalid version '${VERSION}'. Expected format vX.Y.Z (e.g. v0.2.0)."
           exit 1
         fi
@@ -82,6 +82,10 @@ jobs:
 
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v4
+      with:
+        # A release build of an arbitrary ref must not write into the
+        # master cache scope.
+        cache-read-only: true
 
     - name: Set up Android SDK
       uses: android-actions/setup-android@v3
@@ -140,14 +144,16 @@ jobs:
         fi
         ls -lh "${RELEASE_APK}"
         APKSIGNER="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -1)"
-        if [[ -n "${APKSIGNER}" ]]; then
-          APK_FP="$("${APKSIGNER}" verify --print-certs "${RELEASE_APK}" | grep -m1 "SHA-256 digest" | sed 's/.*: *//' | cut -c1-16)"
-          KS_FP="$(keytool -list -v -keystore "${HOME}/.android/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" | sed 's/.*SHA256: *//' | tr -d ': ' | cut -c1-16)"
-          echo "::notice title=SigningCert::apk=${APK_FP} keystore=${KS_FP}"
-          if [[ "${APK_FP,,}" != "${KS_FP,,}" ]]; then
-            echo "::error::APK signing cert does not match the secret keystore; refusing to publish."
-            exit 1
-          fi
+        if [[ -z "${APKSIGNER}" ]]; then
+          echo "::error::apksigner not found; refusing to publish without verifying the signing cert."
+          exit 1
+        fi
+        APK_FP="$("${APKSIGNER}" verify --print-certs "${RELEASE_APK}" | grep -m1 "SHA-256 digest" | sed 's/.*: *//')"
+        KS_FP="$(keytool -list -v -keystore "${HOME}/.android/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" | sed 's/.*SHA256: *//' | tr -d ': ')"
+        echo "::notice title=SigningCert::apk=${APK_FP:0:16} keystore=${KS_FP:0:16}"
+        if [[ -z "${APK_FP}" || -z "${KS_FP}" || "${APK_FP,,}" != "${KS_FP,,}" ]]; then
+          echo "::error::APK signing cert does not match the secret keystore; refusing to publish."
+          exit 1
         fi
 
     - name: Publish GitHub Release
@@ -165,16 +171,35 @@ jobs:
           exit 1
         fi
         SHA="$(git rev-parse HEAD)"
-        if gh release view -R crystalsa/crystalsa-amneziaWG "${VERSION}" >/dev/null 2>&1; then
-          # Re-running an existing release also refreshes title/notes,
-          # not just the uploaded asset.
-          gh release edit -R crystalsa/crystalsa-amneziaWG "${VERSION}" \
+        REPO="${{ github.repository }}"
+        # If the tag already exists it must point at the commit being
+        # built; otherwise the APK would be published under a tag that
+        # names different code (and with a versionCode users may already
+        # have, so they would never receive it as an update).
+        if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+          TAG_SHA="$(git rev-list -n 1 "${VERSION}")"
+          if [[ "${TAG_SHA}" != "${SHA}" ]]; then
+            echo "::error::Tag ${VERSION} points at ${TAG_SHA}, not the built commit ${SHA}. Refusing to publish."
+            exit 1
+          fi
+        fi
+        if gh release view -R "${REPO}" "${VERSION}" >/dev/null 2>&1; then
+          # Upload first, then refresh title/notes and make sure the
+          # release is actually published (not left draft/prerelease).
+          gh release upload -R "${REPO}" "${VERSION}" "${RELEASE_APK}" --clobber
+          gh release edit -R "${REPO}" "${VERSION}" \
             --title "${TITLE}" \
-            --notes "${NOTES}"
-          gh release upload -R crystalsa/crystalsa-amneziaWG "${VERSION}" "${RELEASE_APK}" --clobber
+            --notes "${NOTES}" \
+            --draft=false \
+            --prerelease=false
         else
-          gh release create -R crystalsa/crystalsa-amneziaWG "${VERSION}" "${RELEASE_APK}" \
+          # Draft first so a failed upload does not leave a public
+          # release without its APK.
+          gh release create -R "${REPO}" "${VERSION}" \
+            --draft \
             --target "${SHA}" \
             --title "${TITLE}" \
             --notes "${NOTES}"
+          gh release upload -R "${REPO}" "${VERSION}" "${RELEASE_APK}" --clobber
+          gh release edit -R "${REPO}" "${VERSION}" --draft=false --prerelease=false
         fi

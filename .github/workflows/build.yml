@@ -91,8 +91,14 @@ jobs:
       shell: bash
       env:
         KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD_CHECK: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        KEY_ALIAS_CHECK: ${{ secrets.ANDROID_KEY_ALIAS }}
       run: |
         set -euo pipefail
+        if [[ -z "${KEYSTORE_PASSWORD_CHECK}" || -z "${KEY_ALIAS_CHECK}" ]]; then
+          echo "::error::Missing one of secrets: ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS"
+          exit 1
+        fi
         if [[ -z "${KEYSTORE_B64}" ]]; then
           echo "::error::Missing secret ANDROID_KEYSTORE_BASE64; cannot sign the release AAB."
           exit 1
@@ -124,6 +130,13 @@ jobs:
           echo "Stable debug keystore restored from secret"
         else
           echo "::warning title=No stable debug keystore::Secret ANDROID_DEBUG_KEYSTORE_BASE64 is not set, so this debug APK will be signed with a fresh, ephemeral debug key. Its signature will differ from previous builds and it will NOT install over an already-installed copy. Set the secret for a stable signature (releases refuse to build without it)."
+          # app/build.gradle.kts forces this exact path; without a file
+          # there the build fails instead of using an ephemeral key.
+          mkdir -p "${HOME}/.android"
+          keytool -genkeypair -keystore "${HOME}/.android/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
         fi
 
     - name: Build
@@ -133,7 +146,9 @@ jobs:
       run: |
         set -euo pipefail
         chmod +x ./gradlew
-        ./gradlew --no-daemon --stacktrace "${GRADLE_TASK}"
+        # --no-build-cache: a cached previously-signed output must never be
+        # reused (it bypassed the restored signing keystore once already).
+        ./gradlew --no-daemon --no-build-cache --stacktrace "${GRADLE_TASK}"
 
     - name: Locate built artifact
       id: locate
@@ -183,12 +198,15 @@ jobs:
           exit 1
         fi
 
+        # Password via env, not argv (visible in /proc/<pid>/cmdline).
         jarsigner \
           -keystore "${KEYSTORE_PATH}" \
-          -storepass "${KEYSTORE_PASSWORD}" \
+          -storepass:env KEYSTORE_PASSWORD \
+          -keypass:env KEYSTORE_PASSWORD \
           -signedjar "${SIGNED_AAB}" \
           "${AAB}" \
           "${KEY_ALIAS}"
+        jarsigner -verify "${SIGNED_AAB}" >/dev/null
 
         if [[ ! -f "${SIGNED_AAB}" ]]; then
           echo "::error::Signed AAB was not created: ${SIGNED_AAB}"
@@ -203,4 +221,5 @@ jobs:
         name: ${{ steps.cfg.outputs.artifact_name }}
         path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
         if-no-files-found: error
+        overwrite: true
         retention-days: 14

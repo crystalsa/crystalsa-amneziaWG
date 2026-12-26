@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -128,12 +129,21 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
 
     suspend fun create(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
-        if (Tunnel.isNameInvalid(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
-        if (tunnelMap.containsKey(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
-        addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN).also {
-            AppLog.info(AppLog.Category.TUNNEL, context.getString(R.string.log_event_tunnel_created, name))
+        // Wait for the initial load and take the operation lock, so a
+        // create racing startup/rename cannot duplicate the tunnel in the
+        // list or wedge getTunnels(). NonCancellable: a rotation mid-create
+        // must not leave a config file without a list entry.
+        getTunnels()
+        operationMutex.withLock {
+            withContext(NonCancellable) {
+                if (Tunnel.isNameInvalid(name))
+                    throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
+                if (tunnelMap.containsKey(name))
+                    throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
+                addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN).also {
+                    AppLog.info(AppLog.Category.TUNNEL, context.getString(R.string.log_event_tunnel_created, name))
+                }
+            }
         }
     }
 
@@ -154,15 +164,23 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             tunnelMap.remove(tunnel)
             try {
                 val backend = withContext(Dispatchers.IO) { getBackend() }
+                // Fetch the config before stopping: after a restart it may
+                // not be loaded yet, and a failed delete must be able to
+                // bring the tunnel back up with it.
+                val restoreConfig = if (originalState == Tunnel.State.UP)
+                    try { tunnel.getConfigAsync() } catch (_: Throwable) { tunnel.config }
+                else null
                 if (originalState == Tunnel.State.UP)
                     withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.DOWN, null) }
                 try {
                     withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
                 } catch (e: Throwable) {
-                    if (originalState == Tunnel.State.UP)
-                        withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.UP, tunnel.config) }
+                    if (originalState == Tunnel.State.UP && restoreConfig != null)
+                        withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.UP, restoreConfig) }
                     throw e
                 }
+                handshakeJob?.cancel()
+                tunnel.onStateChanged(Tunnel.State.DOWN)
                 // Only clear paused/backend state once the file is really
                 // gone; a failed delete leaves a paused tunnel paused.
                 try {
@@ -398,23 +416,33 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             context.getString(R.string.log_event_tunnels_loaded, present.count())
         )
         for (name in present)
-            addToList(name, null, if (running.contains(name)) Tunnel.State.UP else Tunnel.State.DOWN)
+            if (!tunnelMap.containsKey(name))
+                addToList(name, null, if (running.contains(name)) Tunnel.State.UP else Tunnel.State.DOWN)
         applicationScope.launch {
-            val lastUsedName = UserKnobs.lastUsedTunnel.first()
-            if (lastUsedName != null)
-                lastUsedTunnel = tunnelMap[lastUsedName]
-            haveLoaded = true
-            restoreState(true)
-            tunnels.complete(tunnelMap)
+            try {
+                val lastUsedName = UserKnobs.lastUsedTunnel.first()
+                if (lastUsedName != null)
+                    lastUsedTunnel = tunnelMap[lastUsedName]
+                haveLoaded = true
+                restoreDecoyTestOriginalIfNeeded()
+                restoreState(true)
+            } finally {
+                haveLoaded = true
+                tunnels.complete(tunnelMap)
+            }
         }
     }
 
     private fun refreshTunnelStates() {
         applicationScope.launch {
             try {
-                val running = withContext(Dispatchers.IO) { getBackend().runningTunnelNames }
-                for (tunnel in tunnelMap)
-                    tunnel.onStateChanged(if (running.contains(tunnel.name)) Tunnel.State.UP else Tunnel.State.DOWN)
+                // Under the operation lock, so a stale running-list cannot
+                // overwrite a state change the user just made.
+                operationMutex.withLock {
+                    val running = withContext(Dispatchers.IO) { getBackend().runningTunnelNames }
+                    for (tunnel in tunnelMap)
+                        tunnel.onStateChanged(if (running.contains(tunnel.name)) Tunnel.State.UP else Tunnel.State.DOWN)
+                }
             } catch (e: Throwable) {
                 Log.e(TAG, Log.getStackTraceString(e))
             }
@@ -429,7 +457,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         AppLog.info(AppLog.Category.SYSTEM, context.getString(R.string.log_event_restore))
         withContext(Dispatchers.IO) {
             try {
-                tunnelMap.filter { previouslyRunning.contains(it.name) }.map { async(Dispatchers.IO + SupervisorJob()) { setTunnelState(it, Tunnel.State.UP) } }
+                tunnelMap.filter { previouslyRunning.contains(it.name) && !((getBackend() as? GoBackend)?.isTunnelPaused(it.name) == true) }.map { async(Dispatchers.IO + SupervisorJob()) { setTunnelState(it, Tunnel.State.UP) } }
                     .awaitAll()
             } catch (e: Throwable) {
                 Log.e(TAG, Log.getStackTraceString(e))
@@ -469,7 +497,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = withContext(Dispatchers.Main.immediate) {
-        operationMutex.withLock {
+        operationMutex.withLock { withContext(NonCancellable) {
             if (Tunnel.isNameInvalid(name))
                 throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
             if (tunnelMap.containsKey(name)) {
@@ -518,21 +546,27 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 context.getString(R.string.log_event_tunnel_renamed, oldName, newName)
             )
             newName!!
-        }
+        } }
     }
 
     suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
-        if (state == Tunnel.State.DOWN) {
-            // Stop must not wait behind a pending resume's DNS retries.
-            (getBackend() as? GoBackend)?.requestCancelPendingUp(tunnel.name)
-        }
+        // An explicit user on/off invalidates stale queued notification
+        // actions (e.g. a disconnect tapped before this turn-on) and must
+        // not wait behind a pending resume's DNS retries.
+        (getBackend() as? GoBackend)?.requestCancelPendingUp(tunnel.name)
         operationMutex.withLock {
             setTunnelStateLocked(tunnel, state)
         }
     }
 
-    // Caller must hold operationMutex.
-    private suspend fun setTunnelStateLocked(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State {
+    // Caller must hold operationMutex. NonCancellable: if the caller's
+    // scope is cancelled (rotation) while the backend is switching, the
+    // backend still finishes, so the UI state and saved running-state
+    // must be synced with reality instead of the pre-change state.
+    private suspend fun setTunnelStateLocked(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State =
+        withContext(NonCancellable) { setTunnelStateLockedInner(tunnel, state) }
+
+    private suspend fun setTunnelStateLockedInner(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State {
         AppLog.info(
             AppLog.Category.CONNECTION,
             context.getString(
@@ -651,7 +685,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         )
         if (endpoint == null) return
         val host = endpoint.host
-        withContext(Dispatchers.IO) {
+        // Bounded wait: a slow DNS must not hold the operation lock (and
+        // every queued pause/disconnect) hostage for a log line. The
+        // lookup itself may linger in the background; we stop waiting.
+        val lookup = applicationScope.async(Dispatchers.IO) {
             val started = System.currentTimeMillis()
             try {
                 val addresses = InetAddress.getAllByName(host)
@@ -678,6 +715,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 )
             }
         }
+        withTimeoutOrNull(3000) { lookup.await() }
     }
 
     private fun handshakeAgeText(stats: Statistics): String {
@@ -783,6 +821,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         val steps = mutableListOf<DiagnoseStep>()
         val config = try {
             tunnel.getConfigAsync()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             steps += DiagnoseStep(false, context.getString(R.string.diag_config_failed, ErrorMessages[e]))
             return steps
@@ -859,7 +899,9 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         val latest = stats.peers().maxOfOrNull {
             stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
         } ?: 0L
-        if (latest > 0L) {
+        val handshakeAgeSec = if (latest > 0L)
+            (System.currentTimeMillis() - latest) / 1000 else Long.MAX_VALUE
+        if (latest > 0L && handshakeAgeSec <= 180) {
             steps += DiagnoseStep(
                 true,
                 context.getString(
@@ -867,6 +909,13 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     QuantityFormatter.formatBytes(stats.totalRx()),
                     QuantityFormatter.formatBytes(stats.totalTx())
                 )
+            )
+        } else if (latest > 0L) {
+            // An old handshake plus cumulative counters do not prove the
+            // tunnel is alive now.
+            steps += DiagnoseStep(
+                false,
+                context.getString(R.string.diag_handshake_stale, handshakeAgeText(stats))
             )
         } else {
             steps += DiagnoseStep(false, context.getString(R.string.diag_handshake_none))
@@ -991,6 +1040,50 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         } catch (_: Throwable) { }
     }
 
+    /** Persists the pre-test I1-I5 so a process death mid-test can be
+     *  undone on next launch instead of keeping an unproven candidate. */
+    private fun persistDecoyTestOriginal(tunnelName: String, packets: List<String>) {
+        try {
+            val obj = JSONObject().put("tunnel", tunnelName)
+                .put("packets", JSONArray(packets))
+            context.getSharedPreferences(DECOY_TEST_PREFS, Context.MODE_PRIVATE)
+                .edit().putString(DECOY_TEST_PENDING_KEY, obj.toString()).commit()
+        } catch (_: Throwable) { }
+    }
+
+    private fun clearDecoyTestOriginal() {
+        try {
+            context.getSharedPreferences(DECOY_TEST_PREFS, Context.MODE_PRIVATE)
+                .edit().remove(DECOY_TEST_PENDING_KEY).commit()
+        } catch (_: Throwable) { }
+    }
+
+    /** Called on load, before restoreState: if the process died during a
+     *  decoy auto-test, put the original I1-I5 back first. */
+    private suspend fun restoreDecoyTestOriginalIfNeeded() {
+        try {
+            val raw = context.getSharedPreferences(DECOY_TEST_PREFS, Context.MODE_PRIVATE)
+                .getString(DECOY_TEST_PENDING_KEY, null) ?: return
+            val obj = JSONObject(raw)
+            val tunnel = tunnelMap[obj.optString("tunnel")] ?: run {
+                clearDecoyTestOriginal(); return
+            }
+            val arr = obj.optJSONArray("packets") ?: run {
+                clearDecoyTestOriginal(); return
+            }
+            val packets = List(5) { arr.optString(it) }
+            val current = tunnel.getConfigAsync()
+            setTunnelConfig(tunnel, configWithDecoyPackets(current, packets))
+            clearDecoyTestOriginal()
+            AppLog.warn(
+                AppLog.Category.CONNECTION,
+                context.getString(R.string.log_decoy_test_restored_after_death, tunnel.name)
+            )
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to restore decoy test original", e)
+        }
+    }
+
     /**
      * Tries decoy packet sets against the real server: remembered winner,
      * current config, no decoy packets, then each generator family. Each
@@ -1013,6 +1106,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         val lines = mutableListOf<String>()
         var originalConfig: Config? = null
         var restored = false
+        var otherWasUp: ObservableTunnel? = null
         suspend fun restoreOriginal() {
             if (restored) return
             restored = true
@@ -1024,6 +1118,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             try {
                 setTunnelConfig(tunnel, original)
             } catch (_: Throwable) { }
+            clearDecoyTestOriginal()
+            // The tunnel that was up before the test goes back up.
+            val other = otherWasUp
+            if (other != null && other !== tunnel && tunnelMap.containsKey(other.name)) {
+                try { setTunnelState(other, Tunnel.State.UP) } catch (_: Throwable) { }
+            }
         }
         try {
             val backend = getBackend()
@@ -1044,6 +1144,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 iface.specialJunkI3.orElse(""), iface.specialJunkI4.orElse(""),
                 iface.specialJunkI5.orElse("")
             )
+            persistDecoyTestOriginal(tunnel.name, currentPackets)
             val winnerKey = decoyWinnerKey(tunnel, original)
             val candidates = mutableListOf<DecoyCandidate>()
             rememberedDecoyWinner(winnerKey)?.let { candidates += it }
@@ -1059,6 +1160,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
             // Only one tunnel can be up; turn any other (or this) tunnel off.
             for (other in tunnelMap.filter { it.state == Tunnel.State.UP }) {
+                if (other !== tunnel) otherWasUp = other
                 setTunnelState(other, Tunnel.State.DOWN)
                 if (other !== tunnel) {
                     val line = context.getString(R.string.decoy_auto_test_other_down, other.name)
@@ -1072,6 +1174,19 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 context.getString(R.string.log_decoy_test_start, tunnel.name, distinct.size)
             )
             distinct.forEachIndexed { index, candidate ->
+                // User interference (delete/pause) stops the test instead
+                // of resurrecting or overwriting what the user just did.
+                if (!tunnelMap.containsKey(tunnel.name) ||
+                    (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+                ) {
+                    lines += context.getString(R.string.decoy_auto_test_interrupted)
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(R.string.log_decoy_test_interrupted, tunnel.name)
+                    )
+                    restoreOriginal()
+                    return DecoyAutoTestResult(null, null, null, true, lines)
+                }
                 onProgress(
                     context.getString(
                         R.string.decoy_auto_test_progress,
@@ -1091,7 +1206,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     val startedAt = System.currentTimeMillis()
                     setTunnelState(tunnel, Tunnel.State.UP)
                     var handshakeAt = 0L
-                    val deadline = startedAt + DECOY_TEST_TIMEOUT_MS
+                    // The 10 s budget is for the handshake itself, counted
+                    // from when the tunnel actually came up, not from
+                    // before DNS/activation ate into it.
+                    val deadline = System.currentTimeMillis() + DECOY_TEST_TIMEOUT_MS
                     while (System.currentTimeMillis() < deadline) {
                         delay(500)
                         val stats = try {
@@ -1120,6 +1238,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                             context.getString(R.string.log_decoy_test_ok, candidate.label, seconds)
                         )
                         rememberDecoyWinner(winnerKey, candidate.label, candidate.packets)
+                        clearDecoyTestOriginal()
                         restored = true // winning config stays; nothing to restore
                         return DecoyAutoTestResult(
                             candidate.label, seconds, candidate.packets, false, lines
@@ -1164,6 +1283,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             return DecoyAutoTestResult(null, null, null, false, lines)
         } catch (e: CancellationException) {
             withContext(NonCancellable) { restoreOriginal() }
+            clearDecoyTestOriginal()
             AppLog.warn(
                 AppLog.Category.CONNECTION,
                 context.getString(R.string.log_decoy_test_cancelled, tunnel.name)
@@ -1221,5 +1341,6 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         private const val STATS_POLL_INTERVAL_MS = 2000L
         private const val DECOY_TEST_TIMEOUT_MS = 10000L
         private const val DECOY_TEST_PREFS = "decoy_auto_test"
+        private const val DECOY_TEST_PENDING_KEY = "pending_original"
     }
 }

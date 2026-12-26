@@ -393,7 +393,12 @@
     <string name="diag_udp_failed">UDP send failed: %1$s</string>
     <string name="diag_handshake_ok">Handshake done, last one %1$s (↓ %2$s · ↑ %3$s)</string>
     <string name="diag_handshake_none">Tunnel is on but no handshake yet — server not answering</string>
+    <string name="diag_handshake_stale">Last handshake is old (%1$s) — connection may be dead</string>
     <string name="diag_not_testable">Not testable while the tunnel is off</string>
     <string name="diag_traffic_ok">Traffic flowing: ↓ %1$s · ↑ %2$s</string>
     <string name="diag_traffic_zero_rx">Sent %1$s, received nothing</string>
+    <string name="decoy_saved_sets_full">Maximum of %1$d saved sets reached</string>
+    <string name="decoy_auto_test_interrupted">Test stopped: tunnel was paused or deleted</string>
+    <string name="log_decoy_test_interrupted">Decoy test for %1$s stopped by user interference</string>
+    <string name="log_decoy_test_restored_after_death">Restored original decoy packets for %1$s after interrupted test</string>
 </resources>

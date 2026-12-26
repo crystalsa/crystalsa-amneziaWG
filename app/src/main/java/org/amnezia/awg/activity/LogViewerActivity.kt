@@ -155,14 +155,16 @@ class LogViewerActivity : AppCompatActivity() {
         binding.recyclerView.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
     }
 
-    private fun exportText(): String = AppLog.exportText(
+    private fun exportText(maxEntries: Int = Int.MAX_VALUE): String = AppLog.exportText(
         levelName = { levelName(it) },
-        categoryName = { categoryName(it) }
+        categoryName = { categoryName(it) },
+        maxEntries = maxEntries
     )
 
     private fun copyLog() {
         val clipboard = getSystemService<ClipboardManager>() ?: return
-        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.log_viewer_title), exportText()))
+        // Capped: a full 2000-line log exceeds the Binder transaction limit.
+        clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.log_viewer_title), exportText(400)))
         Snackbar.make(binding.root, R.string.log_copied, Snackbar.LENGTH_SHORT).show()
     }
 
@@ -170,7 +172,7 @@ class LogViewerActivity : AppCompatActivity() {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, getString(R.string.log_export_subject))
-            putExtra(Intent.EXTRA_TEXT, exportText())
+            putExtra(Intent.EXTRA_TEXT, exportText(400))
         }
         startActivity(Intent.createChooser(intent, getString(R.string.log_export_title)))
     }
@@ -179,7 +181,7 @@ class LogViewerActivity : AppCompatActivity() {
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.log_clear_confirm_title)
             .setMessage(R.string.log_clear_confirm_message)
-            .setPositiveButton(R.string.log_clear) { _, _ -> AppLog.clear() }
+            .setPositiveButton(R.string.log_clear) { _, _ -> technicalLoaded = false; AppLog.clear() }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
@@ -227,17 +229,20 @@ class LogViewerActivity : AppCompatActivity() {
                 ).redirectErrorStream(true).start()
                 val lines = process.inputStream.bufferedReader().readLines()
                 process.waitFor()
-                for (line in lines) {
-                    if (line.isNotBlank() && !line.contains("AmneziaWG/AppLog"))
-                        AppLog.technical(line.trim())
-                }
+                AppLog.replaceTechnical(
+                    lines.filter { it.isNotBlank() && !it.contains("AmneziaWG/AppLog") }
+                        .map { it.trim() }
+                )
             } catch (_: Throwable) { }
         }
         refresh()
     }
 
+    private var diagnoseJob: kotlinx.coroutines.Job? = null
+
     private fun runDiagnose() {
-        lifecycleScope.launch {
+        if (diagnoseJob?.isActive == true) return
+        diagnoseJob = lifecycleScope.launch {
             val manager = getTunnelManager()
             val tunnels = manager.getTunnels()
             val tunnel = tunnels.firstOrNull { it.state == Tunnel.State.UP }

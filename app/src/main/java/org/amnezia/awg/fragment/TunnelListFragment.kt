@@ -139,7 +139,8 @@ class TunnelListFragment : BaseFragment() {
             }
             executePendingBindings()
         }
-        backPressedCallback = requireActivity().onBackPressedDispatcher.addCallback(this) { actionMode?.finish() }
+        backPressedCallback?.remove()
+        backPressedCallback = requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner) { actionMode?.finish() }
         backPressedCallback?.isEnabled = false
 
         return binding?.root
