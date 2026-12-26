@@ -286,16 +286,48 @@ public final class Peer {
         }
 
         /**
-         * Sets the persistent keepalive from a string. Empty or {@code "off"} disables it
-         * (WireGuard compatibility); otherwise the trimmed value is stored as-is.
+         * Sets the persistent keepalive from a string. Empty, {@code "0"}, or {@code "off"} disables it;
+         * otherwise validates a single integer or {@code min-max} range within {@code 0..65535}.
          */
         public Builder setPersistentKeepalive(final String persistentKeepalive)
                 throws BadConfigException {
             final String trimmed = persistentKeepalive.trim();
             if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("off")) {
                 this.persistentKeepalive = Optional.empty();
+                return this;
+            }
+            final int dashIndex = trimmed.indexOf('-');
+            if (dashIndex >= 0) {
+                final String[] parts = trimmed.split("-", -1);
+                if (parts.length != 2 || parts[0].trim().isEmpty() || parts[1].trim().isEmpty()) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                            Reason.INVALID_NUMBER, trimmed);
+                }
+                final int min;
+                final int max;
+                try {
+                    min = Integer.parseInt(parts[0].trim());
+                    max = Integer.parseInt(parts[1].trim());
+                } catch (final NumberFormatException e) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE, trimmed, e);
+                }
+                if (min < 0 || max > 65535 || min > max) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                            Reason.INVALID_VALUE, trimmed);
+                }
+                this.persistentKeepalive = Optional.of(min + "-" + max);
             } else {
-                this.persistentKeepalive = Optional.of(trimmed);
+                final int value;
+                try {
+                    value = Integer.parseInt(trimmed);
+                } catch (final NumberFormatException e) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE, trimmed, e);
+                }
+                if (value < 0 || value > 65535) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                            Reason.INVALID_VALUE, trimmed);
+                }
+                this.persistentKeepalive = value == 0 ? Optional.empty() : Optional.of(String.valueOf(value));
             }
             return this;
         }

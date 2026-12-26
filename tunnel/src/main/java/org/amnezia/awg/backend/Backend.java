@@ -81,4 +81,22 @@ public interface Backend {
      * @param callback The callback to invoke on status changes, or null to clear.
      */
     void setStatusCallback(@Nullable StatusCallback callback);
+
+    /**
+     * Notify the backend that a tunnel has been deleted so any paused/cached state is cleared.
+     */
+    default void onTunnelDeleted(Tunnel tunnel) {
+    }
+
+    /**
+     * Notify the backend that a tunnel has been renamed.
+     */
+    default void onTunnelRenamed(Tunnel tunnel, String oldName) {
+    }
+
+    /**
+     * Notify the backend that a tunnel's configuration has been updated.
+     */
+    default void onTunnelConfigUpdated(Tunnel tunnel, Config newConfig) {
+    }
 }

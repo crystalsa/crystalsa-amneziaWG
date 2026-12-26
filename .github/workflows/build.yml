@@ -126,9 +126,9 @@ jobs:
         set -euo pipefail
         
         if [[ "${{ steps.cfg.outputs.kind }}" == "aab" ]]; then
-          FILE="./ui/build/outputs/bundle/release/ui-release.aab"
+          FILE="./app/build/outputs/bundle/release/app-release.aab"
         else
-          FILE="./ui/build/outputs/apk/debug/ui-debug.apk"
+          FILE="./app/build/outputs/apk/debug/app-debug.apk"
         fi
         
         if [[ -z "${FILE}" ]]; then

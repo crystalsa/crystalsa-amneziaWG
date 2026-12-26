@@ -49,19 +49,33 @@ jobs:
       with:
         packages: platform-tools
 
-    - name: Cache debug keystore for a stable signature
-      uses: actions/cache@v4
-      with:
-        path: ~/.android/debug.keystore
-        key: debug-keystore-v1
+    - name: Restore stable debug keystore
+      shell: bash
+      env:
+        DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${DEBUG_KEYSTORE_B64}" ]]; then
+          mkdir -p "${HOME}/.android"
+          echo "${DEBUG_KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
+          echo "Stable debug keystore restored from secret"
+        else
+          echo "No ANDROID_DEBUG_KEYSTORE_BASE64 secret; using project/default debug keystore"
+        fi
 
     - name: Build APK
       shell: bash
       run: |
         set -euo pipefail
         chmod +x ./gradlew
-        ./gradlew --no-daemon --stacktrace assembleDebug
-        cp ui/build/outputs/apk/debug/ui-debug.apk "AmneziaWG-fork-${{ inputs.version }}.apk"
+        VERSION_NAME="${{ inputs.version }}"
+        VERSION_NAME="${VERSION_NAME#v}"
+        COMMIT_COUNT="$(git rev-list --count HEAD)"
+        VERSION_CODE=$((100 + COMMIT_COUNT))
+        ./gradlew --no-daemon --stacktrace assembleDebug \
+          -PamneziawgVersionName="${VERSION_NAME}" \
+          -PamneziawgVersionCode="${VERSION_CODE}"
+        cp app/build/outputs/apk/debug/app-debug.apk "AmneziaWG-fork-${{ inputs.version }}.apk"
         ls -lh "AmneziaWG-fork-${{ inputs.version }}.apk"
 
     - name: Publish GitHub Release

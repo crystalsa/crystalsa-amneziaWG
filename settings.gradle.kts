@@ -24,7 +24,7 @@ plugins {
 rootProject.name = "amneziawg-android"
 
 include(":tunnel")
-include(":ui")
+include(":app")
 
 configure<SettingsExtension> {
     buildToolsVersion = "36.0.0"

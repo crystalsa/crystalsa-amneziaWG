@@ -7,4 +7,5 @@
     <string name="traffic_resume">ادامه</string>
     <string name="traffic_disconnect">قطع اتصال</string>
     <string name="traffic_paused">متوقف</string>
+    <string name="traffic_resume_failed">ادامه ناموفق بود • برای تلاش دوباره «ادامه» را بزنید</string>
 </resources>

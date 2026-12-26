@@ -9,10 +9,14 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.system.OsConstants;
 import android.util.Log;
@@ -30,14 +34,17 @@ import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.InetAddress;
-import java.util.Locale;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
@@ -51,16 +58,36 @@ import static org.amnezia.awg.GoBackend.*;
 @NonNullForAll
 public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
+    private static final long TRAFFIC_POLL_INTERVAL_MS = 2000L;
     private static final String TAG = "AmneziaWG/GoBackend";
+    private static final String PREFS_VPN_STATE = "awg_vpn_state";
+    private static final String KEY_PAUSED_TUNNEL_NAME = "paused_tunnel_name";
+    private static final ExecutorService ACTION_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, "GoBackendAction");
+        t.setDaemon(true);
+        return t;
+    });
+
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
+    @Nullable private static volatile GoBackend activeInstance;
+    @Nullable private static volatile BackendProvider backendProvider;
+    @Nullable private static volatile TunnelControlDelegate controlDelegate;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
+
     private final Context context;
-    @Nullable private Config currentConfig;
-    @Nullable private Tunnel currentTunnel;
-    private int currentTunnelHandle = -1;
+    private final Object stateLock = new Object();
+    private final Object notificationLock = new Object();
+    private final Object screenLock = new Object();
+    private final AtomicLong trafficSessionId = new AtomicLong(0);
+    private final boolean nativeLibraryAvailable;
+
+    @Nullable private volatile Config currentConfig;
+    @Nullable private volatile Tunnel currentTunnel;
+    private volatile int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
     @Nullable private Thread trafficThread;
     @Nullable private Tunnel pausedTunnel;
+    @Nullable private String pausedTunnelName;
     @Nullable private Config pausedConfig;
     private boolean keepServiceForPause;
     @Nullable private StatusCallback statusCallback;
@@ -71,8 +98,16 @@ public final class GoBackend implements Backend {
      * @param context An Android {@link Context}
      */
     public GoBackend(final Context context) {
-        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
-        this.context = context;
+        boolean loaded = false;
+        try {
+            SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
+            loaded = true;
+        } catch (final Throwable e) {
+            Log.w(TAG, "libwg-go native library unavailable; running with stubbed Go backend", e);
+        }
+        this.nativeLibraryAvailable = loaded;
+        this.context = context.getApplicationContext();
+        activeInstance = this;
     }
 
     /**
@@ -85,7 +120,52 @@ public final class GoBackend implements Backend {
         alwaysOnCallback = cb;
     }
 
+    public static void setBackendProvider(@Nullable final BackendProvider provider) {
+        backendProvider = provider;
+    }
 
+    public static void setTunnelControlDelegate(@Nullable final TunnelControlDelegate delegate) {
+        controlDelegate = delegate;
+    }
+
+    /**
+     * Clears any leftover notification if the OS restarted the app and no tunnel is active or paused.
+     */
+    public static void clearStaleNotificationIfIdle(final Context context) {
+        final GoBackend instance = activeInstance;
+        if (instance != null) {
+            synchronized (instance.stateLock) {
+                if (instance.currentTunnel != null || instance.pausedTunnel != null)
+                    return;
+            }
+        }
+        final String persistedPaused = getPersistedPausedTunnelName(context);
+        if (persistedPaused != null) {
+            final TunnelControlDelegate delegate = controlDelegate;
+            if (delegate != null && delegate.resolveTunnel(persistedPaused) != null)
+                return;
+            setPersistedPausedTunnelName(context, null);
+        }
+        final NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager != null)
+            manager.cancel(VpnService.TRAFFIC_NOTIFICATION_ID);
+    }
+
+    @Nullable
+    private static String getPersistedPausedTunnelName(final Context context) {
+        final SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_VPN_STATE, Context.MODE_PRIVATE);
+        return prefs.getString(KEY_PAUSED_TUNNEL_NAME, null);
+    }
+
+    private static void setPersistedPausedTunnelName(final Context context, @Nullable final String name) {
+        final SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_VPN_STATE, Context.MODE_PRIVATE);
+        if (name == null)
+            prefs.edit().remove(KEY_PAUSED_TUNNEL_NAME).apply();
+        else
+            prefs.edit().putString(KEY_PAUSED_TUNNEL_NAME, name).apply();
+    }
 
     /**
      * Method to get the names of running tunnels.
@@ -94,9 +174,10 @@ public final class GoBackend implements Backend {
      */
     @Override
     public Set<String> getRunningTunnelNames() {
-        if (currentTunnel != null) {
+        final Tunnel tunnel = currentTunnel;
+        if (tunnel != null) {
             final Set<String> runningTunnels = new ArraySet<>();
-            runningTunnels.add(currentTunnel.getName());
+            runningTunnels.add(tunnel.getName());
             return runningTunnels;
         }
         return Collections.emptySet();
@@ -122,9 +203,10 @@ public final class GoBackend implements Backend {
     @Override
     public Statistics getStatistics(final Tunnel tunnel) {
         final Statistics stats = new Statistics();
-        if (tunnel != currentTunnel || currentTunnelHandle == -1)
+        final int handle = currentTunnelHandle;
+        if (!nativeLibraryAvailable || tunnel != currentTunnel || handle == -1)
             return stats;
-        final String config = awgGetConfig(currentTunnelHandle);
+        final String config = awgGetConfig(handle);
         if (config == null)
             return stats;
         Key key = null;
@@ -182,7 +264,6 @@ public final class GoBackend implements Backend {
         return stats;
     }
 
-
     /**
      * Get the last handshake time for a given {@link Tunnel}.
      *
@@ -191,9 +272,10 @@ public final class GoBackend implements Backend {
      */
     @Override
     public long getLastHandshake(final Tunnel tunnel) {
-        if (tunnel != currentTunnel || currentTunnelHandle == -1)
+        final int handle = currentTunnelHandle;
+        if (!nativeLibraryAvailable || tunnel != currentTunnel || handle == -1)
             return -3; // Tunnel not active
-        final String config = awgGetConfig(currentTunnelHandle);
+        final String config = awgGetConfig(handle);
         if (config == null) {
             Log.e(TAG, "Failed to get tunnel config");
             return -2;
@@ -219,8 +301,71 @@ public final class GoBackend implements Backend {
      *
      * @param callback The callback to invoke on status change
      */
+    @Override
     public void setStatusCallback(@Nullable final StatusCallback callback) {
         this.statusCallback = callback;
+    }
+
+    @Override
+    public void onTunnelDeleted(final Tunnel tunnel) {
+        synchronized (stateLock) {
+            final boolean isPausedTarget = tunnel == pausedTunnel
+                    || (pausedTunnelName != null && pausedTunnelName.equals(tunnel.getName()))
+                    || tunnel.getName().equals(getPersistedPausedTunnelName(context));
+            if (isPausedTarget) {
+                clearPausedStateLocked();
+                if (currentTunnel == null) {
+                    stopTrafficNotification();
+                    stopServiceIfRunning();
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onTunnelRenamed(final Tunnel tunnel, final String oldName) {
+        synchronized (stateLock) {
+            final boolean isPausedTarget = tunnel == pausedTunnel
+                    || (pausedTunnelName != null && pausedTunnelName.equals(oldName))
+                    || oldName.equals(getPersistedPausedTunnelName(context));
+            if (isPausedTarget) {
+                pausedTunnel = tunnel;
+                pausedTunnelName = tunnel.getName();
+                setPersistedPausedTunnelName(context, pausedTunnelName);
+                if (currentTunnel == null) {
+                    try {
+                        vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
+                    } catch (final Exception ignored) { }
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onTunnelConfigUpdated(final Tunnel tunnel, final Config newConfig) {
+        synchronized (stateLock) {
+            final boolean isPausedTarget = tunnel == pausedTunnel
+                    || (pausedTunnelName != null && pausedTunnelName.equals(tunnel.getName()));
+            if (isPausedTarget) {
+                pausedTunnel = tunnel;
+                pausedTunnelName = tunnel.getName();
+                pausedConfig = newConfig;
+            }
+        }
+    }
+
+    private void clearPausedStateLocked() {
+        pausedTunnel = null;
+        pausedTunnelName = null;
+        pausedConfig = null;
+        setPersistedPausedTunnelName(context, null);
+    }
+
+    private void stopServiceIfRunning() {
+        try {
+            if (vpnService.isDone())
+                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
+        } catch (final Exception ignored) { }
     }
 
     /**
@@ -230,9 +375,12 @@ public final class GoBackend implements Backend {
     private void launchStatusJob() {
         stopStatusJob();
         Log.d(TAG, "Launch status job");
+        final Tunnel targetTunnel = currentTunnel;
         statusThread = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
-                final long lastHandshake = getLastHandshake(currentTunnel);
+                if (targetTunnel == null || targetTunnel != currentTunnel)
+                    break;
+                final long lastHandshake = getLastHandshake(targetTunnel);
 
                 // Check if tunnel is no longer active (race condition protection)
                 if (lastHandshake == -3L) {
@@ -252,8 +400,6 @@ public final class GoBackend implements Backend {
                 }
 
                 // Only positive handshake time indicates successful connection
-                // -1 may be returned if unable to parse output (doesn't mean no connection)
-                // -2 indicates command execution error (also doesn't mean no connection)
                 if (lastHandshake > 0L) {
                     if (statusCallback != null) {
                         statusCallback.onStatusChanged(true);
@@ -291,6 +437,8 @@ public final class GoBackend implements Backend {
      */
     @Override
     public String getVersion() {
+        if (!nativeLibraryAvailable)
+            return "stub (native library stripped)";
         return awgVersion();
     }
 
@@ -306,28 +454,40 @@ public final class GoBackend implements Backend {
      */
     @Override
     public State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
-        final State originalState = getState(tunnel);
+        synchronized (stateLock) {
+            final State originalState = getState(tunnel);
 
-        if (state == State.TOGGLE)
-            state = originalState == State.UP ? State.DOWN : State.UP;
-        if (state == originalState && tunnel == currentTunnel && config == currentConfig)
-            return originalState;
-        if (state == State.UP) {
-            final Config originalConfig = currentConfig;
-            final Tunnel originalTunnel = currentTunnel;
-            if (currentTunnel != null)
-                setStateInternal(currentTunnel, null, State.DOWN);
-            try {
-                setStateInternal(tunnel, config, state);
-            } catch (final Exception e) {
-                if (originalTunnel != null)
-                    setStateInternal(originalTunnel, originalConfig, State.UP);
-                throw e;
+            if (state == State.TOGGLE)
+                state = originalState == State.UP ? State.DOWN : State.UP;
+            if (state == originalState && tunnel == currentTunnel && config == currentConfig)
+                return originalState;
+            if (state == State.UP) {
+                final Config originalConfig = currentConfig;
+                final Tunnel originalTunnel = currentTunnel;
+                if (currentTunnel != null)
+                    setStateInternal(currentTunnel, null, State.DOWN);
+                try {
+                    setStateInternal(tunnel, config, state);
+                } catch (final Exception e) {
+                    if (originalTunnel != null) {
+                        try {
+                            setStateInternal(originalTunnel, originalConfig, State.UP);
+                        } catch (final Exception ignored) { }
+                    }
+                    throw e;
+                }
+            } else if (state == State.DOWN) {
+                if (tunnel == currentTunnel) {
+                    setStateInternal(tunnel, null, State.DOWN);
+                } else if (tunnel == pausedTunnel
+                        || (pausedTunnelName != null && pausedTunnelName.equals(tunnel.getName()))) {
+                    clearPausedStateLocked();
+                    stopTrafficNotification();
+                    stopServiceIfRunning();
+                }
             }
-        } else if (state == State.DOWN && tunnel == currentTunnel) {
-            setStateInternal(tunnel, null, State.DOWN);
+            return getState(tunnel);
         }
-        return getState(tunnel);
     }
 
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
@@ -340,6 +500,9 @@ public final class GoBackend implements Backend {
 
             if (VpnService.prepare(context) != null)
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
+
+            if (!nativeLibraryAvailable)
+                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, -1);
 
             final VpnService service;
             if (!vpnService.isDone()) {
@@ -360,7 +523,6 @@ public final class GoBackend implements Backend {
                 Log.w(TAG, "Tunnel already up");
                 return;
             }
-
 
             dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
                 // Pre-resolve IPs so they're cached when building the userspace string
@@ -434,6 +596,7 @@ public final class GoBackend implements Backend {
             if (currentTunnelHandle < 0)
                 throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
 
+            clearPausedStateLocked();
             currentTunnel = tunnel;
             currentConfig = config;
 
@@ -449,103 +612,236 @@ public final class GoBackend implements Backend {
             }
             stopStatusJob();
             stopTrafficNotification();
-            int handleToClose = currentTunnelHandle;
+            final int handleToClose = currentTunnelHandle;
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
-            awgTurnOff(handleToClose);
+            if (nativeLibraryAvailable)
+                awgTurnOff(handleToClose);
             if (!keepServiceForPause) {
-                try {
-                    vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-                } catch (final TimeoutException ignored) { }
+                stopServiceIfRunning();
             }
         }
 
         tunnel.onStateChange(state);
     }
 
-
-
     // Notification actions: pause keeps the service (and a resume button) alive,
     // disconnect ends everything.
     void pauseCurrentTunnel() {
-        final Tunnel tunnel = currentTunnel;
-        final Config config = currentConfig;
-        if (tunnel == null || config == null)
-            return;
-        pausedTunnel = tunnel;
-        pausedConfig = config;
-        keepServiceForPause = true;
-        try {
-            setStateInternal(tunnel, null, State.DOWN);
-            vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName());
-        } catch (final Exception e) {
-            Log.e(TAG, "Failed to pause tunnel", e);
-            pausedTunnel = null;
-            pausedConfig = null;
-        } finally {
-            keepServiceForPause = false;
+        synchronized (stateLock) {
+            final Tunnel tunnel = currentTunnel;
+            final Config config = currentConfig;
+            if (tunnel == null || config == null)
+                return;
+            pausedTunnel = tunnel;
+            pausedTunnelName = tunnel.getName();
+            pausedConfig = config;
+            setPersistedPausedTunnelName(context, pausedTunnelName);
+            keepServiceForPause = true;
+            try {
+                setStateInternal(tunnel, null, State.DOWN);
+                if (vpnService.isDone())
+                    vpnService.get(0, TimeUnit.NANOSECONDS).showPausedNotification(tunnel.getName(), null);
+                final TunnelControlDelegate delegate = controlDelegate;
+                if (delegate != null)
+                    delegate.onTunnelStateChangedFromNotification(tunnel, State.DOWN);
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to pause tunnel", e);
+                clearPausedStateLocked();
+                stopTrafficNotification();
+                stopServiceIfRunning();
+            } finally {
+                keepServiceForPause = false;
+            }
         }
     }
 
     void resumePausedTunnel() {
-        final Tunnel tunnel = pausedTunnel;
-        final Config config = pausedConfig;
-        if (tunnel == null || config == null)
-            return;
-        pausedTunnel = null;
-        pausedConfig = null;
-        try {
-            setStateInternal(tunnel, config, State.UP);
-        } catch (final Exception e) {
-            Log.e(TAG, "Failed to resume tunnel", e);
+        synchronized (stateLock) {
+            if (currentTunnel != null) {
+                // Already active; ignore rapid duplicate taps
+                return;
+            }
+            Tunnel targetTunnel = pausedTunnel;
+            String targetName = pausedTunnelName != null
+                    ? pausedTunnelName
+                    : getPersistedPausedTunnelName(context);
+            if (targetName == null && targetTunnel != null)
+                targetName = targetTunnel.getName();
+            if (targetName == null) {
+                clearPausedStateLocked();
+                stopTrafficNotification();
+                stopServiceIfRunning();
+                return;
+            }
+
+            Config targetConfig = pausedConfig;
+            final TunnelControlDelegate delegate = controlDelegate;
+            if (delegate != null) {
+                final ResolvedTunnel resolved = delegate.resolveTunnel(targetName);
+                if (resolved == null) {
+                    // Tunnel was deleted while paused
+                    Log.w(TAG, "Paused tunnel \"" + targetName + "\" no longer exists; clearing paused notification");
+                    clearPausedStateLocked();
+                    stopTrafficNotification();
+                    stopServiceIfRunning();
+                    return;
+                }
+                targetTunnel = resolved.tunnel;
+                if (resolved.config != null)
+                    targetConfig = resolved.config;
+            }
+
+            if (targetTunnel == null || targetConfig == null) {
+                clearPausedStateLocked();
+                stopTrafficNotification();
+                stopServiceIfRunning();
+                return;
+            }
+
+            try {
+                setStateInternal(targetTunnel, targetConfig, State.UP);
+                if (delegate != null)
+                    delegate.onTunnelStateChangedFromNotification(targetTunnel, State.UP);
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to resume tunnel", e);
+                if (e instanceof BackendException
+                        && ((BackendException) e).getReason() == Reason.TUNNEL_MISSING_CONFIG) {
+                    clearPausedStateLocked();
+                    stopTrafficNotification();
+                    stopServiceIfRunning();
+                } else {
+                    // Keep paused state intact so Resume and Disconnect buttons continue working
+                    pausedTunnel = targetTunnel;
+                    pausedTunnelName = targetTunnel.getName();
+                    pausedConfig = targetConfig;
+                    setPersistedPausedTunnelName(context, pausedTunnelName);
+                    try {
+                        if (!vpnService.isDone())
+                            context.startService(new Intent(context, VpnService.class));
+                        final VpnService service = vpnService.get(1, TimeUnit.SECONDS);
+                        service.setOwner(this);
+                        service.showPausedNotification(
+                                targetTunnel.getName(),
+                                context.getString(R.string.traffic_resume_failed));
+                    } catch (final Exception notifyErr) {
+                        Log.w(TAG, "Unable to update paused failure notification", notifyErr);
+                    }
+                }
+            }
         }
     }
 
     void disconnectCurrentTunnel() {
-        final Tunnel tunnel = currentTunnel;
-        pausedTunnel = null;
-        pausedConfig = null;
-        try {
-            if (tunnel != null)
-                setStateInternal(tunnel, null, State.DOWN);
-            else {
-                final VpnService service = vpnService.get(0, TimeUnit.NANOSECONDS);
-                service.cancelTrafficNotification();
-                service.stopSelf();
+        synchronized (stateLock) {
+            final Tunnel tunnel = currentTunnel;
+            clearPausedStateLocked();
+            try {
+                if (tunnel != null) {
+                    setStateInternal(tunnel, null, State.DOWN);
+                    final TunnelControlDelegate delegate = controlDelegate;
+                    if (delegate != null)
+                        delegate.onTunnelStateChangedFromNotification(tunnel, State.DOWN);
+                } else {
+                    stopTrafficNotification();
+                    stopServiceIfRunning();
+                }
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to disconnect tunnel", e);
+                stopTrafficNotification();
+                stopServiceIfRunning();
             }
-        } catch (final Exception e) {
-            Log.e(TAG, "Failed to disconnect tunnel", e);
         }
     }
 
-    // Live traffic notification: download/upload rates with arrows, updated every second
-    // while a tunnel is up, like other VPN apps show in the notification shade.
+    // Live traffic notification: download/upload rates with arrows, updated every 2 seconds
+    // while screen is on and a tunnel is up, pausing polling completely when screen is off.
     private void startTrafficNotification(final VpnService service, final Tunnel tunnel) {
         stopTrafficNotification();
+        final long sessionId = trafficSessionId.incrementAndGet();
         trafficThread = new Thread(() -> {
-            long prevRx = -1;
-            long prevTx = -1;
-            long prevTime = SystemClock.elapsedRealtime();
-            while (!Thread.currentThread().isInterrupted()) {
-                if (currentTunnel != tunnel || currentTunnelHandle == -1)
-                    break;
-                final Statistics stats = getStatistics(tunnel);
-                final long rx = stats.totalRx();
-                final long tx = stats.totalTx();
-                final long now = SystemClock.elapsedRealtime();
-                final double seconds = Math.max(0.001, (now - prevTime) / 1000.0);
-                final long rxRate = prevRx < 0 ? 0 : Math.max(0, Math.round((rx - prevRx) / seconds));
-                final long txRate = prevTx < 0 ? 0 : Math.max(0, Math.round((tx - prevTx) / seconds));
-                prevRx = rx;
-                prevTx = tx;
-                prevTime = now;
-                service.showTrafficNotification(tunnel.getName(), rxRate, txRate, rx, tx);
-                try {
-                    Thread.sleep(1000);
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
+            final PowerManager powerManager = context.getSystemService(PowerManager.class);
+            final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(final Context ctx, final Intent intent) {
+                    synchronized (screenLock) {
+                        screenLock.notifyAll();
+                    }
+                }
+            };
+            boolean receiverRegistered = false;
+            try {
+                final IntentFilter filter = new IntentFilter();
+                filter.addAction(Intent.ACTION_SCREEN_ON);
+                filter.addAction(Intent.ACTION_SCREEN_OFF);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                    context.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                else
+                    context.registerReceiver(screenReceiver, filter);
+                receiverRegistered = true;
+            } catch (final Exception e) {
+                Log.w(TAG, "Failed to register screen state receiver", e);
+            }
+
+            try {
+                long prevRx = -1;
+                long prevTx = -1;
+                long prevTime = SystemClock.elapsedRealtime();
+                while (!Thread.currentThread().isInterrupted() && sessionId == trafficSessionId.get()) {
+                    if (currentTunnel != tunnel || currentTunnelHandle == -1)
+                        break;
+
+                    if (powerManager != null && !powerManager.isInteractive()) {
+                        synchronized (screenLock) {
+                            while (!Thread.currentThread().isInterrupted()
+                                    && sessionId == trafficSessionId.get()
+                                    && currentTunnel == tunnel
+                                    && currentTunnelHandle != -1
+                                    && !powerManager.isInteractive()) {
+                                try {
+                                    screenLock.wait(60_000L);
+                                } catch (final InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
+                        }
+                        if (Thread.currentThread().isInterrupted() || sessionId != trafficSessionId.get())
+                            break;
+                        // Reset baseline after screen wakes so spike isn't skewed
+                        prevRx = -1;
+                        prevTx = -1;
+                        prevTime = SystemClock.elapsedRealtime();
+                    }
+
+                    final Statistics stats = getStatistics(tunnel);
+                    final long rx = stats.totalRx();
+                    final long tx = stats.totalTx();
+                    final long now = SystemClock.elapsedRealtime();
+                    final double seconds = Math.max(0.001, (now - prevTime) / 1000.0);
+                    final long rxRate = prevRx < 0 ? 0 : Math.max(0, Math.round((rx - prevRx) / seconds));
+                    final long txRate = prevTx < 0 ? 0 : Math.max(0, Math.round((tx - prevTx) / seconds));
+                    prevRx = rx;
+                    prevTx = tx;
+                    prevTime = now;
+
+                    if (Thread.currentThread().isInterrupted() || sessionId != trafficSessionId.get())
+                        break;
+                    service.showTrafficNotification(sessionId, tunnel.getName(), rxRate, txRate, rx, tx);
+
+                    try {
+                        Thread.sleep(TRAFFIC_POLL_INTERVAL_MS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            } finally {
+                if (receiverRegistered) {
+                    try {
+                        context.unregisterReceiver(screenReceiver);
+                    } catch (final Exception ignored) { }
                 }
             }
         }, "TrafficNotification");
@@ -553,13 +849,25 @@ public final class GoBackend implements Backend {
     }
 
     private void stopTrafficNotification() {
+        trafficSessionId.incrementAndGet();
         if (trafficThread != null) {
             trafficThread.interrupt();
             trafficThread = null;
         }
-        try {
-            vpnService.get(0, TimeUnit.NANOSECONDS).cancelTrafficNotification();
-        } catch (final Exception ignored) { }
+        synchronized (screenLock) {
+            screenLock.notifyAll();
+        }
+        synchronized (notificationLock) {
+            try {
+                if (vpnService.isDone())
+                    vpnService.get(0, TimeUnit.NANOSECONDS).cancelTrafficNotification();
+                else {
+                    final NotificationManager manager = context.getSystemService(NotificationManager.class);
+                    if (manager != null)
+                        manager.cancel(VpnService.TRAFFIC_NOTIFICATION_ID);
+                }
+            } catch (final Exception ignored) { }
+        }
     }
 
     static String formatTrafficRate(final long bytesPerSecond) {
@@ -584,7 +892,26 @@ public final class GoBackend implements Backend {
         void alwaysOnTriggered();
     }
 
-    // TODO: When we finally drop API 21 and move to API 24, delete this and replace with the ordinary CompletableFuture.
+    public interface BackendProvider {
+        @Nullable GoBackend getBackend();
+    }
+
+    public static final class ResolvedTunnel {
+        public final Tunnel tunnel;
+        @Nullable public final Config config;
+
+        public ResolvedTunnel(final Tunnel tunnel, @Nullable final Config config) {
+            this.tunnel = tunnel;
+            this.config = config;
+        }
+    }
+
+    public interface TunnelControlDelegate {
+        @Nullable ResolvedTunnel resolveTunnel(String name);
+
+        void onTunnelStateChangedFromNotification(Tunnel tunnel, State newState);
+    }
+
     private static final class GhettoCompletableFuture<V> {
         private final LinkedBlockingQueue<V> completion = new LinkedBlockingQueue<>(1);
         private final FutureTask<V> result = new FutureTask<>(completion::peek);
@@ -619,15 +946,11 @@ public final class GoBackend implements Backend {
     public static class VpnService extends android.net.VpnService {
         @Nullable private GoBackend owner;
 
-
         private static final int TRAFFIC_NOTIFICATION_ID = 1001;
         private static final String TRAFFIC_CHANNEL_ID = "traffic";
+        private static final Object STATIC_NOTIFY_LOCK = new Object();
 
-        void showTrafficNotification(final String tunnelName, final long rxRate, final long txRate,
-                                     final long rxTotal, final long txTotal) {
-            final NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager == null)
-                return;
+        private void ensureNotificationChannel(final NotificationManager manager) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationChannel channel = manager.getNotificationChannel(TRAFFIC_CHANNEL_ID);
                 if (channel == null) {
@@ -638,36 +961,54 @@ public final class GoBackend implements Backend {
                     manager.createNotificationChannel(channel);
                 }
             }
-            final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            PendingIntent contentIntent = null;
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                contentIntent = PendingIntent.getActivity(this, 0, launch,
-                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            }
-            final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
-                    : new Notification.Builder(this);
-            builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                    .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_connected))
-                    .setContentText("\u2193 " + formatTrafficRate(rxRate) + " (" + formatTrafficBytes(rxTotal)
-                            + ")   \u2191 " + formatTrafficRate(txRate) + " (" + formatTrafficBytes(txTotal) + ")")
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setShowWhen(false)
-                    .setCategory(Notification.CATEGORY_SERVICE)
-                    .setVisibility(Notification.VISIBILITY_PUBLIC);
-            if (contentIntent != null)
-                builder.setContentIntent(contentIntent);
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_media_pause, getString(R.string.traffic_pause),
-                    actionIntent(ACTION_PAUSE, 1)).build());
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
-                    actionIntent(ACTION_DISCONNECT, 2)).build());
-            manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
         }
 
+        void showTrafficNotification(final long sessionId, final String tunnelName,
+                                     final long rxRate, final long txRate,
+                                     final long rxTotal, final long txTotal) {
+            final GoBackend backend = owner;
+            final Object lock = backend != null ? backend.notificationLock : STATIC_NOTIFY_LOCK;
+            synchronized (lock) {
+                if (backend == null
+                        || sessionId != backend.trafficSessionId.get()
+                        || backend.currentTunnel == null
+                        || backend.currentTunnelHandle == -1) {
+                    return;
+                }
+                final NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager == null)
+                    return;
+                ensureNotificationChannel(manager);
+                final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                PendingIntent contentIntent = null;
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    contentIntent = PendingIntent.getActivity(this, 0, launch,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                }
+                final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
+                        : new Notification.Builder(this);
+                builder.setSmallIcon(R.drawable.ic_stat_traffic)
+                        .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_connected))
+                        .setContentText("\u2193 " + formatTrafficRate(rxRate) + " (" + formatTrafficBytes(rxTotal)
+                                + ")   \u2191 " + formatTrafficRate(txRate) + " (" + formatTrafficBytes(txTotal) + ")")
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .setShowWhen(false)
+                        .setCategory(Notification.CATEGORY_SERVICE)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC);
+                if (contentIntent != null)
+                    builder.setContentIntent(contentIntent);
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_media_pause, getString(R.string.traffic_pause),
+                        actionIntent(ACTION_PAUSE, 1)).build());
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
+                        actionIntent(ACTION_DISCONNECT, 2)).build());
+                manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
+            }
+        }
 
         static final String ACTION_PAUSE = "org.amnezia.awg.action.PAUSE_TUNNEL";
         static final String ACTION_RESUME = "org.amnezia.awg.action.RESUME_TUNNEL";
@@ -679,33 +1020,40 @@ public final class GoBackend implements Backend {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         }
 
-        void showPausedNotification(final String tunnelName) {
-            final NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager == null)
-                return;
-            final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
-                    : new Notification.Builder(this);
-            builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                    .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_paused))
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setShowWhen(false)
-                    .setCategory(Notification.CATEGORY_SERVICE)
-                    .setVisibility(Notification.VISIBILITY_PUBLIC);
-            final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                builder.setContentIntent(PendingIntent.getActivity(this, 0, launch,
-                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        void showPausedNotification(final String tunnelName, @Nullable final String statusText) {
+            final GoBackend backend = owner;
+            final Object lock = backend != null ? backend.notificationLock : STATIC_NOTIFY_LOCK;
+            synchronized (lock) {
+                final NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager == null)
+                    return;
+                ensureNotificationChannel(manager);
+                final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
+                        : new Notification.Builder(this);
+                builder.setSmallIcon(R.drawable.ic_stat_traffic)
+                        .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_paused))
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .setShowWhen(false)
+                        .setCategory(Notification.CATEGORY_SERVICE)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC);
+                if (statusText != null && !statusText.isEmpty())
+                    builder.setContentText(statusText);
+                final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    builder.setContentIntent(PendingIntent.getActivity(this, 0, launch,
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+                }
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_media_play, getString(R.string.traffic_resume),
+                        actionIntent(ACTION_RESUME, 3)).build());
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
+                        actionIntent(ACTION_DISCONNECT, 2)).build());
+                manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
             }
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_media_play, getString(R.string.traffic_resume),
-                    actionIntent(ACTION_RESUME, 3)).build());
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
-                    actionIntent(ACTION_DISCONNECT, 2)).build());
-            manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
         }
 
         void cancelTrafficNotification() {
@@ -727,15 +1075,20 @@ public final class GoBackend implements Backend {
         @Override
         public void onDestroy() {
             cancelTrafficNotification();
-            if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
-                if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        awgTurnOff(owner.currentTunnelHandle);
-                    owner.currentTunnel = null;
-                    owner.currentTunnelHandle = -1;
-                    owner.currentConfig = null;
-                    tunnel.onStateChange(State.DOWN);
+            final GoBackend backend = owner;
+            if (backend != null) {
+                synchronized (backend.stateLock) {
+                    backend.stopStatusJob();
+                    backend.stopTrafficNotification();
+                    final Tunnel tunnel = backend.currentTunnel;
+                    if (tunnel != null) {
+                        if (backend.nativeLibraryAvailable && backend.currentTunnelHandle != -1)
+                            awgTurnOff(backend.currentTunnelHandle);
+                        backend.currentTunnel = null;
+                        backend.currentTunnelHandle = -1;
+                        backend.currentConfig = null;
+                        tunnel.onStateChange(State.DOWN);
+                    }
                 }
             }
             vpnService = vpnService.newIncompleteFuture();
@@ -746,17 +1099,8 @@ public final class GoBackend implements Backend {
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
             vpnService.complete(this);
             final String action = intent == null ? null : intent.getAction();
-            if (owner != null && (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action)
-                    || ACTION_DISCONNECT.equals(action))) {
-                final GoBackend backend = owner;
-                new Thread(() -> {
-                    if (ACTION_PAUSE.equals(action))
-                        backend.pauseCurrentTunnel();
-                    else if (ACTION_RESUME.equals(action))
-                        backend.resumePausedTunnel();
-                    else
-                        backend.disconnectCurrentTunnel();
-                }, "NotificationAction").start();
+            if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action) || ACTION_DISCONNECT.equals(action)) {
+                ACTION_EXECUTOR.submit(() -> handleNotificationAction(action));
                 return START_STICKY;
             }
             if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
@@ -765,6 +1109,27 @@ public final class GoBackend implements Backend {
                     alwaysOnCallback.alwaysOnTriggered();
             }
             return super.onStartCommand(intent, flags, startId);
+        }
+
+        private void handleNotificationAction(final String action) {
+            GoBackend backend = owner != null ? owner : activeInstance;
+            if (backend == null && backendProvider != null) {
+                backend = backendProvider.getBackend();
+            }
+            if (backend == null) {
+                setPersistedPausedTunnelName(this, null);
+                cancelTrafficNotification();
+                stopSelf();
+                return;
+            }
+            this.owner = backend;
+            if (ACTION_PAUSE.equals(action)) {
+                backend.pauseCurrentTunnel();
+            } else if (ACTION_RESUME.equals(action)) {
+                backend.resumePausedTunnel();
+            } else {
+                backend.disconnectCurrentTunnel();
+            }
         }
 
         public void setOwner(final GoBackend owner) {
