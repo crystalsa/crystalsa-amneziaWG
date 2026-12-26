@@ -1,0 +1,81 @@
+name: Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.2.0)"
+        required: true
+      ref:
+        description: "Git ref to build (commit/branch/tag)"
+        required: true
+        default: "master"
+      title:
+        description: "Release title"
+        required: true
+      notes:
+        description: "Release notes (Persian changelog)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.ref }}
+        submodules: recursive
+        fetch-depth: 0
+
+    - name: Set up JDK
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "17"
+
+    - name: Set up Gradle
+      uses: gradle/actions/setup-gradle@v4
+
+    - name: Set up Android SDK
+      uses: android-actions/setup-android@v3
+      with:
+        packages: platform-tools
+
+    - name: Cache debug keystore for a stable signature
+      uses: actions/cache@v4
+      with:
+        path: ~/.android/debug.keystore
+        key: debug-keystore-v1
+
+    - name: Build APK
+      shell: bash
+      run: |
+        set -euo pipefail
+        chmod +x ./gradlew
+        ./gradlew --no-daemon --stacktrace assembleDebug
+        cp ui/build/outputs/apk/debug/ui-debug.apk "AmneziaWG-fork-${{ inputs.version }}.apk"
+        ls -lh "AmneziaWG-fork-${{ inputs.version }}.apk"
+
+    - name: Publish GitHub Release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        SHA="$(git rev-parse HEAD)"
+        if gh release view "${{ inputs.version }}" >/dev/null 2>&1; then
+          gh release upload "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" --clobber
+        else
+          gh release create "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" \
+            --target "${SHA}" \
+            --title "${{ inputs.title }}" \
+            --notes "${{ inputs.notes }}"
+        fi
