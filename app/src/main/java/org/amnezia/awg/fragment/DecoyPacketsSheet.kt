@@ -3,6 +3,7 @@
  */
 package org.amnezia.awg.fragment
 
+import android.app.Activity
 import android.content.Context
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -14,11 +15,18 @@ import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.os.bundleOf
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.setFragmentResult
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import org.amnezia.awg.Application
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.GoBackend
+import org.amnezia.awg.model.TunnelManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.amnezia.awg.util.DecoyPacketGenerator
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,6 +48,13 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     private var saveNameDialogShowing = false
     private var saveNameInput: EditText? = null
     private var restoredSaveName: String? = null
+    private var autoTestJob: Job? = null
+
+    private val vpnPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK)
+                startAutoTest()
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,12 +136,104 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
             showSavedSets { showPreview() }
         }
 
+        view.findViewById<View>(R.id.decoy_auto_test).setOnClickListener {
+            onAutoTestClicked()
+        }
+        view.findViewById<View>(R.id.decoy_auto_test_cancel).setOnClickListener {
+            autoTestJob?.cancel()
+        }
+
         restoredSaveName?.let { name ->
             restoredSaveName = null
             view.post { if (isAdded) promptAndSaveCurrentSet(name) }
         }
 
         return view
+    }
+
+
+    private fun onAutoTestClicked() {
+        if (autoTestJob?.isActive == true) return
+        val tunnelName = arguments?.getString(ARG_TUNNEL_NAME)
+        if (tunnelName.isNullOrEmpty()) {
+            Toast.makeText(requireContext(), R.string.decoy_auto_test_no_tunnel, Toast.LENGTH_LONG).show()
+            return
+        }
+        // VPN consent must be granted before the test can bring tunnels up.
+        val prepareIntent = try {
+            GoBackend.VpnService.prepare(requireContext())
+        } catch (_: Throwable) {
+            null
+        }
+        if (prepareIntent != null)
+            vpnPermissionLauncher.launch(prepareIntent)
+        else
+            startAutoTest()
+    }
+
+    private fun startAutoTest() {
+        if (autoTestJob?.isActive == true) return
+        val tunnelName = arguments?.getString(ARG_TUNNEL_NAME) ?: return
+        val root = view ?: return
+        val progress = root.findViewById<TextView>(R.id.decoy_auto_test_progress)
+        val cancelButton = root.findViewById<View>(R.id.decoy_auto_test_cancel)
+        val testButton = root.findViewById<View>(R.id.decoy_auto_test)
+        progress.visibility = View.VISIBLE
+        cancelButton.visibility = View.VISIBLE
+        testButton.isEnabled = false
+        isCancelable = false
+        autoTestJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val manager = Application.getTunnelManager()
+                val tunnel = manager.getTunnels()[tunnelName]
+                if (tunnel == null) {
+                    Toast.makeText(
+                        requireContext(), R.string.decoy_auto_test_no_tunnel, Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                val result = manager.runDecoyAutoTest(tunnel) { text ->
+                    progress.text = text
+                }
+                showAutoTestResult(result)
+            } finally {
+                progress.visibility = View.GONE
+                cancelButton.visibility = View.GONE
+                testButton.isEnabled = true
+                isCancelable = true
+            }
+        }
+    }
+
+    private fun showAutoTestResult(result: TunnelManager.DecoyAutoTestResult) {
+        if (!isAdded) return
+        val summary = when {
+            result.cancelled -> getString(R.string.decoy_auto_test_cancelled)
+            result.successLabel != null -> getString(
+                R.string.decoy_auto_test_success,
+                result.successLabel, result.handshakeSeconds ?: "?"
+            )
+            else -> getString(R.string.decoy_auto_test_failed_all)
+        }
+        val message = (listOf(summary) + result.lines).joinToString("\n")
+        // Keep the editor fields in sync with the winning set.
+        result.winningPackets?.let { packets ->
+            setFragmentResult(
+                REQUEST_KEY,
+                bundleOf(
+                    RESULT_I1 to packets.getOrElse(0) { "" },
+                    RESULT_I2 to packets.getOrElse(1) { "" },
+                    RESULT_I3 to packets.getOrElse(2) { "" },
+                    RESULT_I4 to packets.getOrElse(3) { "" },
+                    RESULT_I5 to packets.getOrElse(4) { "" }
+                )
+            )
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.decoy_auto_test_result_title)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     private fun chipIdForFamily(f: DecoyPacketGenerator.Family): Int = when (f) {
@@ -301,6 +408,13 @@ class DecoyPacketsSheet : BottomSheetDialogFragment() {
     }
 
     companion object {
+        private const val ARG_TUNNEL_NAME = "tunnel_name"
+
+        fun newInstance(tunnelName: String?): DecoyPacketsSheet =
+            DecoyPacketsSheet().apply {
+                arguments = bundleOf(ARG_TUNNEL_NAME to tunnelName)
+            }
+
         const val REQUEST_KEY = "decoy_packets"
         const val RESULT_I1 = "i1"
         const val RESULT_I2 = "i2"

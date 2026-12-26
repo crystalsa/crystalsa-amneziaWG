@@ -117,7 +117,7 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
                 if (childFragmentManager.findFragmentByTag(TAG_DECOY_SHEET) != null)
                     return@setOnClickListener
                 // showNow so a fast double tap sees the sheet already added.
-                DecoyPacketsSheet().showNow(childFragmentManager, TAG_DECOY_SHEET)
+                DecoyPacketsSheet.newInstance(tunnel?.name).showNow(childFragmentManager, TAG_DECOY_SHEET)
             }
             childFragmentManager.setFragmentResultListener(DecoyPacketsSheet.REQUEST_KEY, viewLifecycleOwner) { _, bundle ->
                 val packets = arrayOf(

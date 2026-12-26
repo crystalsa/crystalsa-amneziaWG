@@ -28,6 +28,7 @@ import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.amnezia.awg.util.AppLog
+import org.amnezia.awg.util.DecoyPacketGenerator
 import org.amnezia.awg.util.ErrorMessages
 import org.amnezia.awg.util.QuantityFormatter
 import android.net.ConnectivityManager
@@ -39,7 +40,9 @@ import java.net.InetAddress
 import org.amnezia.awg.util.UserKnobs
 import org.amnezia.awg.util.applicationScope
 import org.amnezia.awg.config.Config
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -55,8 +58,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Maintains and mediates changes to the set of available AmneziaWG tunnels,
@@ -79,6 +86,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private var haveLoaded = false
     // Handshake watcher for the tunnel currently coming up (one at a time).
     private var handshakeJob: Job? = null
+    private val decoyTestRunning = AtomicBoolean(false)
 
     fun onUiStarted() {
         if (foregroundUiCount.incrementAndGet() > 0)
@@ -918,6 +926,254 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
+
+    data class DecoyAutoTestResult(
+        val successLabel: String?,
+        val handshakeSeconds: String?,
+        val winningPackets: List<String>?,
+        val cancelled: Boolean,
+        val lines: List<String>
+    )
+
+    private data class DecoyCandidate(val label: String, val packets: List<String>)
+
+    /** Original config with only I1-I5 replaced; every other field is kept
+     *  byte-for-byte by round-tripping the awg-quick text. */
+    private fun configWithDecoyPackets(original: Config, packets: List<String>): Config {
+        val kept = original.toAwgQuickString().lines().filterNot { line ->
+            val key = line.substringBefore('=').trim()
+            key in setOf("I1", "I2", "I3", "I4", "I5")
+        }
+        val out = StringBuilder()
+        var inserted = false
+        for (line in kept) {
+            out.append(line).append('\n')
+            if (!inserted && line.trim().equals("[Interface]", ignoreCase = true)) {
+                packets.forEachIndexed { i, packet ->
+                    if (packet.isNotBlank())
+                        out.append("I${i + 1} = ").append(packet).append('\n')
+                }
+                inserted = true
+            }
+        }
+        return Config.parse(ByteArrayInputStream(out.toString().toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun decoyWinnerKey(tunnel: ObservableTunnel, config: Config): String {
+        val endpoint = config.peers.firstOrNull()?.endpoint?.orElse(null)
+        val server = endpoint?.let { "${it.host}:${it.port}" } ?: tunnel.name
+        return "${tunnel.name}|$server"
+    }
+
+    private fun rememberedDecoyWinner(key: String): DecoyCandidate? {
+        return try {
+            val prefs = context.getSharedPreferences(DECOY_TEST_PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString(key, null) ?: return null
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("packets") ?: return null
+            val packets = List(5) { arr.optString(it) }
+            val label = obj.optString("label").ifEmpty { return null }
+            DecoyCandidate(
+                context.getString(R.string.decoy_auto_test_remembered, label), packets
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun rememberDecoyWinner(key: String, label: String, packets: List<String>) {
+        try {
+            val obj = JSONObject()
+                .put("label", label)
+                .put("packets", JSONArray(packets))
+            context.getSharedPreferences(DECOY_TEST_PREFS, Context.MODE_PRIVATE)
+                .edit().putString(key, obj.toString()).apply()
+        } catch (_: Throwable) { }
+    }
+
+    /**
+     * Tries decoy packet sets against the real server: remembered winner,
+     * current config, no decoy packets, then each generator family. Each
+     * set is saved to the tunnel, the tunnel is brought up, and a native
+     * handshake within ~10 s counts as success. On success the winning set
+     * stays and the tunnel stays up; otherwise (or on cancellation) the
+     * original config is restored and the tunnel is turned off. A paused
+     * tunnel is never disturbed: the test refuses to start instead.
+     */
+    suspend fun runDecoyAutoTest(
+        tunnel: ObservableTunnel,
+        onProgress: (String) -> Unit
+    ): DecoyAutoTestResult {
+        if (!decoyTestRunning.compareAndSet(false, true)) {
+            return DecoyAutoTestResult(
+                null, null, null, false,
+                listOf(context.getString(R.string.decoy_auto_test_already_running))
+            )
+        }
+        val lines = mutableListOf<String>()
+        var originalConfig: Config? = null
+        var restored = false
+        suspend fun restoreOriginal() {
+            if (restored) return
+            restored = true
+            val original = originalConfig ?: return
+            try {
+                if (tunnel.state == Tunnel.State.UP)
+                    setTunnelState(tunnel, Tunnel.State.DOWN)
+            } catch (_: Throwable) { }
+            try {
+                setTunnelConfig(tunnel, original)
+            } catch (_: Throwable) { }
+        }
+        try {
+            val backend = getBackend()
+            val paused = tunnelMap.firstOrNull {
+                backend is GoBackend && backend.isTunnelPaused(it.name)
+            }
+            if (paused != null) {
+                return DecoyAutoTestResult(
+                    null, null, null, false,
+                    listOf(context.getString(R.string.decoy_auto_test_paused, paused.name))
+                )
+            }
+            val original = tunnel.getConfigAsync()
+            originalConfig = original
+            val iface = original.getInterface()
+            val currentPackets = listOf(
+                iface.specialJunkI1.orElse(""), iface.specialJunkI2.orElse(""),
+                iface.specialJunkI3.orElse(""), iface.specialJunkI4.orElse(""),
+                iface.specialJunkI5.orElse("")
+            )
+            val winnerKey = decoyWinnerKey(tunnel, original)
+            val candidates = mutableListOf<DecoyCandidate>()
+            rememberedDecoyWinner(winnerKey)?.let { candidates += it }
+            candidates += DecoyCandidate(
+                context.getString(R.string.decoy_auto_test_current), currentPackets
+            )
+            candidates += DecoyCandidate(
+                context.getString(R.string.decoy_auto_test_none), List(5) { "" }
+            )
+            for (family in DecoyPacketGenerator.Family.entries)
+                candidates += DecoyCandidate(family.name, DecoyPacketGenerator.generate(family))
+            val distinct = candidates.distinctBy { it.packets }
+
+            // Only one tunnel can be up; turn any other (or this) tunnel off.
+            for (other in tunnelMap.filter { it.state == Tunnel.State.UP }) {
+                setTunnelState(other, Tunnel.State.DOWN)
+                if (other !== tunnel) {
+                    val line = context.getString(R.string.decoy_auto_test_other_down, other.name)
+                    lines += line
+                    AppLog.info(AppLog.Category.CONNECTION, line)
+                }
+            }
+
+            AppLog.info(
+                AppLog.Category.CONNECTION,
+                context.getString(R.string.log_decoy_test_start, tunnel.name, distinct.size)
+            )
+            distinct.forEachIndexed { index, candidate ->
+                onProgress(
+                    context.getString(
+                        R.string.decoy_auto_test_progress,
+                        candidate.label, index + 1, distinct.size
+                    )
+                )
+                AppLog.info(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_decoy_test_trying,
+                        candidate.label, index + 1, distinct.size
+                    )
+                )
+                try {
+                    if (candidate.packets != currentPackets || index > 0)
+                        setTunnelConfig(tunnel, configWithDecoyPackets(original, candidate.packets))
+                    val startedAt = System.currentTimeMillis()
+                    setTunnelState(tunnel, Tunnel.State.UP)
+                    var handshakeAt = 0L
+                    val deadline = startedAt + DECOY_TEST_TIMEOUT_MS
+                    while (System.currentTimeMillis() < deadline) {
+                        delay(500)
+                        val stats = try {
+                            withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val latest = stats?.peers()?.maxOfOrNull {
+                            stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
+                        } ?: 0L
+                        if (latest > startedAt) {
+                            handshakeAt = latest
+                            break
+                        }
+                    }
+                    if (handshakeAt > 0L) {
+                        val seconds = String.format(
+                            java.util.Locale.US, "%.1f",
+                            (handshakeAt - startedAt).coerceAtLeast(0) / 1000.0
+                        )
+                        lines += context.getString(
+                            R.string.decoy_auto_test_line_ok, candidate.label, seconds
+                        )
+                        AppLog.info(
+                            AppLog.Category.CONNECTION,
+                            context.getString(R.string.log_decoy_test_ok, candidate.label, seconds)
+                        )
+                        rememberDecoyWinner(winnerKey, candidate.label, candidate.packets)
+                        restored = true // winning config stays; nothing to restore
+                        return DecoyAutoTestResult(
+                            candidate.label, seconds, candidate.packets, false, lines
+                        )
+                    }
+                    lines += context.getString(
+                        R.string.decoy_auto_test_line_fail, candidate.label
+                    )
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_decoy_test_fail,
+                            candidate.label, (DECOY_TEST_TIMEOUT_MS / 1000).toInt()
+                        )
+                    )
+                    setTunnelState(tunnel, Tunnel.State.DOWN)
+                    delay(500)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    lines += context.getString(
+                        R.string.decoy_auto_test_line_error, candidate.label, ErrorMessages[e]
+                    )
+                    AppLog.error(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_decoy_test_error, candidate.label, ErrorMessages[e]
+                        )
+                    )
+                    try {
+                        if (tunnel.state == Tunnel.State.UP)
+                            setTunnelState(tunnel, Tunnel.State.DOWN)
+                    } catch (_: Throwable) { }
+                    delay(500)
+                }
+            }
+            restoreOriginal()
+            AppLog.warn(
+                AppLog.Category.CONNECTION,
+                context.getString(R.string.log_decoy_test_none_connected, tunnel.name)
+            )
+            return DecoyAutoTestResult(null, null, null, false, lines)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { restoreOriginal() }
+            AppLog.warn(
+                AppLog.Category.CONNECTION,
+                context.getString(R.string.log_decoy_test_cancelled, tunnel.name)
+            )
+            return DecoyAutoTestResult(null, null, null, true, lines)
+        } finally {
+            decoyTestRunning.set(false)
+        }
+    }
+
     class IntentReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             val pendingResult = goAsync()
@@ -963,5 +1219,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     companion object {
         private const val TAG = "AmneziaWG/TunnelManager"
         private const val STATS_POLL_INTERVAL_MS = 2000L
+        private const val DECOY_TEST_TIMEOUT_MS = 10000L
+        private const val DECOY_TEST_PREFS = "decoy_auto_test"
     }
 }
