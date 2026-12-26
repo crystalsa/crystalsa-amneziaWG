@@ -71,10 +71,10 @@ jobs:
       run: |
         set -euo pipefail
         SHA="$(git rev-parse HEAD)"
-        if gh release view "${{ inputs.version }}" >/dev/null 2>&1; then
-          gh release upload "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" --clobber
+        if gh release view -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" >/dev/null 2>&1; then
+          gh release upload -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" --clobber
         else
-          gh release create "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" \
+          gh release create -R crystalsa/crystalsa-amneziaWG "${{ inputs.version }}" "AmneziaWG-fork-${{ inputs.version }}.apk" \
             --target "${SHA}" \
             --title "${{ inputs.title }}" \
             --notes "${{ inputs.notes }}"
