@@ -109,6 +109,8 @@ jobs:
           exit 1
         fi
         echo "Stable debug keystore restored from secret"
+        ls -l "${HOME}/.android/debug.keystore"
+        keytool -list -v -keystore "${HOME}/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -E "Alias name|SHA256:" || echo "::warning::keytool could not read restored keystore with standard debug credentials"
 
     - name: Build APK
       shell: bash
