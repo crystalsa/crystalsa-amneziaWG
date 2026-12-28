@@ -64,6 +64,8 @@ public final class GoBackend implements Backend {
     private static final long STATUS_JOB_TIMEOUT_MS = 180_000L;
     private static final long STATISTICS_CACHE_TTL_MS = 2_500L;
     private static final long TRAFFIC_POLL_INTERVAL_MS = 2000L;
+    private static final long TRAFFIC_POLL_MAX_INTERVAL_MS = 15000L;
+    private static final long TRAFFIC_POLL_IDLE_INTERVAL_MS = 10000L;
     private static final String TAG = "AmneziaWG/GoBackend";
     private static final String PREFS_VPN_STATE = "awg_vpn_state";
     private static final String KEY_PAUSED_TUNNEL_NAME = "paused_tunnel_name";
@@ -563,7 +565,8 @@ public final class GoBackend implements Backend {
         Log.d(TAG, "Launch status job");
         final Tunnel targetTunnel = currentTunnel;
         final Thread thread = new Thread(() -> {
-            final long deadline = SystemClock.elapsedRealtime() + STATUS_JOB_TIMEOUT_MS;
+            final long startedAt = SystemClock.elapsedRealtime();
+            final long deadline = startedAt + STATUS_JOB_TIMEOUT_MS;
             try {
                 while (!Thread.currentThread().isInterrupted()) {
                     if (targetTunnel == null || targetTunnel != currentTunnel)
@@ -591,10 +594,16 @@ public final class GoBackend implements Backend {
                     // until the deadline instead of polling forever.
                     final long remaining = deadline - SystemClock.elapsedRealtime();
                     try {
-                        // Past the deadline keep checking slowly: a very
-                        // late handshake must still flip the UI to
-                        // connected instead of leaving it connecting.
-                        Thread.sleep(remaining > 0 ? Math.min(1000L, remaining) : 10_000L);
+                        // Adaptive: fast while a handshake is likely,
+                        // slower as the wait drags on. Past the deadline
+                        // keep checking slowly: a very late handshake must
+                        // still flip the UI to connected. The job stops
+                        // for good on the first handshake.
+                        final long waited = SystemClock.elapsedRealtime() - startedAt;
+                        final long interval = remaining <= 0 ? 10_000L
+                                : waited < 15_000L ? 1000L
+                                : waited < 60_000L ? 2000L : 5000L;
+                        Thread.sleep(remaining <= 0 ? interval : Math.min(interval, remaining));
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                         break;
@@ -1187,6 +1196,8 @@ public final class GoBackend implements Backend {
                 long lastShownTxRate = -1;
                 long lastShownRx = -1;
                 long lastShownTx = -1;
+                String lastShownFlag = null;
+                long pollIntervalMs = TRAFFIC_POLL_INTERVAL_MS;
                 while (!Thread.currentThread().isInterrupted() && sessionId == trafficSessionId.get()) {
                     if (currentTunnel != tunnel || currentTunnelHandle == -1)
                         break;
@@ -1215,6 +1226,7 @@ public final class GoBackend implements Backend {
                         prevRx = -1;
                         prevTx = -1;
                         prevTime = SystemClock.elapsedRealtime();
+                        pollIntervalMs = TRAFFIC_POLL_INTERVAL_MS;
                     }
 
                     final boolean notificationsEnabled = service.areTrafficNotificationsEnabled();
@@ -1225,10 +1237,12 @@ public final class GoBackend implements Backend {
                     final boolean statisticsUiActive = delegate != null && delegate.isStatisticsUiActive();
                     if (!notificationsEnabled && !statisticsUiActive) {
                         // Nobody can see the numbers: do not read statistics
-                        // or rebuild a notification that cannot be posted.
+                        // or rebuild a notification that cannot be posted,
+                        // and check back rarely (battery).
                         prevRx = -1;
                         prevTx = -1;
                         prevTime = SystemClock.elapsedRealtime();
+                        pollIntervalMs = TRAFFIC_POLL_IDLE_INTERVAL_MS;
                     } else {
                         final Statistics stats = getStatisticsFresh(tunnel);
                         final long rx = stats.totalRx();
@@ -1245,9 +1259,14 @@ public final class GoBackend implements Backend {
                             break;
                         // Skip rebuilding the notification when nothing it
                         // shows has changed (steady zero traffic included).
+                        // A late country-flag result counts as a change, so
+                        // the title updates as soon as the flag is known.
+                        final String flag = delegate != null
+                                ? delegate.tunnelFlag(tunnel.getName()) : null;
                         final boolean unchanged = hasShownNotification
                                 && rxRate == lastShownRxRate && txRate == lastShownTxRate
-                                && rx == lastShownRx && tx == lastShownTx;
+                                && rx == lastShownRx && tx == lastShownTx
+                                && java.util.Objects.equals(flag, lastShownFlag);
                         if (notificationsEnabled && !unchanged
                                 && service.showTrafficNotification(sessionId, tunnel.getName(), rxRate, txRate, rx, tx)) {
                             hasShownNotification = true;
@@ -1255,11 +1274,19 @@ public final class GoBackend implements Backend {
                             lastShownTxRate = txRate;
                             lastShownRx = rx;
                             lastShownTx = tx;
+                            lastShownFlag = flag;
                         }
+                        // Adaptive polling: fast while traffic moves,
+                        // backing off while rates stay at zero. Screen-off
+                        // already pauses this thread entirely above.
+                        if (rxRate == 0 && txRate == 0)
+                            pollIntervalMs = Math.min(pollIntervalMs * 2, TRAFFIC_POLL_MAX_INTERVAL_MS);
+                        else
+                            pollIntervalMs = TRAFFIC_POLL_INTERVAL_MS;
                     }
 
                     try {
-                        Thread.sleep(TRAFFIC_POLL_INTERVAL_MS);
+                        Thread.sleep(pollIntervalMs);
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                         break;
@@ -1422,6 +1449,11 @@ public final class GoBackend implements Backend {
         default boolean isStatisticsUiActive() {
             return false;
         }
+
+        /** Flag emoji of the tunnel's exit-IP country (globe if unknown). */
+        default String tunnelFlag(final String tunnelName) {
+            return "\uD83C\uDF10";
+        }
     }
 
     private static final class GhettoCompletableFuture<V> {
@@ -1515,8 +1547,11 @@ public final class GoBackend implements Backend {
                 final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                         ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
                         : new Notification.Builder(this);
+                final TunnelControlDelegate flagDelegate = controlDelegate;
+                final String flag = flagDelegate != null
+                        ? flagDelegate.tunnelFlag(tunnelName) : "\uD83C\uDF10";
                 builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                        .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_connected))
+                        .setContentTitle(flag + " " + tunnelName + " \u2022 " + getString(R.string.traffic_connected))
                         .setContentText("\u2193 " + formatTrafficRate(rxRate) + " (" + formatTrafficBytes(rxTotal)
                                 + ")   \u2191 " + formatTrafficRate(txRate) + " (" + formatTrafficBytes(txTotal) + ")")
                         .setOngoing(true)
@@ -1566,8 +1601,11 @@ public final class GoBackend implements Backend {
                 final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                         ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
                         : new Notification.Builder(this);
+                final TunnelControlDelegate flagDelegate = controlDelegate;
+                final String flag = flagDelegate != null
+                        ? flagDelegate.tunnelFlag(tunnelName) : "\uD83C\uDF10";
                 builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                        .setContentTitle(tunnelName + " \u2022 " + getString(R.string.traffic_paused))
+                        .setContentTitle(flag + " " + tunnelName + " \u2022 " + getString(R.string.traffic_paused))
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
                         .setShowWhen(false)

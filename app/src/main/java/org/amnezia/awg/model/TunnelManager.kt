@@ -60,6 +60,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.io.FileNotFoundException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -72,7 +74,24 @@ import org.json.JSONObject
 class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private val tunnels = CompletableDeferred<ObservableSortedKeyedArrayList<String, ObservableTunnel>>()
     private val context: Context = get()
-    private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
+    // User-defined list order (drag reorder), persisted by tunnel name.
+    // Tunnels not in the list sort after ordered ones, naturally by name.
+    private val tunnelOrder: MutableList<String> = loadTunnelOrder()
+    private val tunnelOrderComparator = Comparator<String> { a, b ->
+        val ia = tunnelOrder.indexOf(a)
+        val ib = tunnelOrder.indexOf(b)
+        when {
+            ia >= 0 && ib >= 0 -> ia.compareTo(ib)
+            ia >= 0 -> -1
+            ib >= 0 -> 1
+            else -> TunnelComparator.compare(a, b)
+        }
+    }
+    private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(tunnelOrderComparator)
+    private val anyTunnelUp = MutableStateFlow(false)
+    private var lastConnectedName: String? = loadLastConnectedName()
+    private val countryDetecting: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    private val countryAttempted: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
     private val operationMutex = Mutex()
     private val foregroundUiCount = AtomicInteger(0)
     private val isUiForeground = MutableStateFlow(false)
@@ -123,7 +142,67 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
         val tunnel = ObservableTunnel(this, name, config, state)
         tunnelMap.add(tunnel)
+        applyCachedCountry(tunnel, null)
+        tunnel.onLastConnectedChanged(name == lastConnectedName)
         return tunnel
+    }
+
+    private fun loadTunnelOrder(): MutableList<String> = try {
+        val raw = context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_TUNNEL_ORDER, null)
+        if (raw == null) mutableListOf()
+        else {
+            val arr = JSONArray(raw)
+            MutableList(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }.toMutableList()
+        }
+    } catch (_: Throwable) {
+        mutableListOf()
+    }
+
+    private fun persistTunnelOrder() {
+        try {
+            context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_TUNNEL_ORDER, JSONArray(tunnelOrder).toString()).apply()
+        } catch (_: Throwable) { }
+    }
+
+    private fun loadLastConnectedName(): String? = try {
+        context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_CONNECTED, null)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Drag reorder from the list UI. Main thread only. The new order is
+     *  persisted immediately, so it survives process death. */
+    fun moveTunnel(fromIndex: Int, toIndex: Int) {
+        if (fromIndex == toIndex || fromIndex !in tunnelMap.indices || toIndex !in tunnelMap.indices)
+            return
+        val names = tunnelMap.map { it.name }.toMutableList()
+        val moved = names.removeAt(fromIndex)
+        names.add(toIndex, moved)
+        tunnelOrder.clear()
+        tunnelOrder.addAll(names)
+        persistTunnelOrder()
+        // Rebuild so the sorted list follows the new comparator order.
+        val copy = tunnelMap.toList()
+        tunnelMap.clear()
+        for (tunnel in copy)
+            tunnelMap.add(tunnel)
+    }
+
+    private fun markLastConnected(tunnel: ObservableTunnel) {
+        if (lastConnectedName == tunnel.name) {
+            tunnel.onLastConnectedChanged(true)
+            return
+        }
+        lastConnectedName = tunnel.name
+        try {
+            context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAST_CONNECTED, tunnel.name).apply()
+        } catch (_: Throwable) { }
+        for (t in tunnelMap)
+            t.onLastConnectedChanged(t === tunnel)
     }
 
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
@@ -140,6 +219,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
                 if (tunnelMap.containsKey(name))
                     throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
+                if (name !in tunnelOrder) {
+                    tunnelOrder.add(name)
+                    persistTunnelOrder()
+                }
                 addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN).also {
                     AppLog.info(AppLog.Category.TUNNEL, context.getString(R.string.log_event_tunnel_created, name))
                 }
@@ -189,6 +272,15 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     Log.e(TAG, "Failed to clear backend state for deleted tunnel ${tunnel.name}", e)
                 }
                 saveState()
+                if (tunnelOrder.remove(tunnel.name))
+                    persistTunnelOrder()
+                if (lastConnectedName == tunnel.name) {
+                    lastConnectedName = null
+                    try {
+                        context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                            .remove(KEY_LAST_CONNECTED).apply()
+                    } catch (_: Throwable) { }
+                }
                 AppLog.info(
                     AppLog.Category.TUNNEL,
                     context.getString(R.string.log_event_tunnel_deleted, tunnel.name)
@@ -267,6 +359,9 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
             override fun isStatisticsUiActive(): Boolean = isTunnelListVisible.value
 
+            override fun tunnelFlag(tunnelName: String): String =
+                tunnelMap[tunnelName]?.countryFlag ?: ObservableTunnel.UNKNOWN_FLAG
+
             override fun onNotificationActionFailed(tunnelName: String, action: String, error: Throwable) {
                 AppLog.error(
                     AppLog.Category.NOTIFICATION,
@@ -298,6 +393,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     )
                 )
                 applicationScope.launch(Dispatchers.Main.immediate) {
+                    anyTunnelUp.value = tunnelMap.any { it.state == Tunnel.State.UP } ||
+                        newState == Tunnel.State.UP
+                    if (newState == Tunnel.State.DOWN)
+                        countryAttempted.remove(tunnel.name)
                     if (newState == Tunnel.State.UP && tunnel is ObservableTunnel) {
                         lastUsedTunnel = tunnel
                         if (pendingConnectedStatus) {
@@ -326,21 +425,36 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         // does not read the statistics a second time.
         applicationScope.launch {
             val powerManager = context.getSystemService(PowerManager::class.java)
-            combine(isUiForeground, isTunnelListVisible) { foreground, listVisible ->
-                foreground && listVisible
+            // No periodic timer at all while no tunnel is up: the flow
+            // combination only becomes active once a tunnel turns on.
+            combine(isUiForeground, isTunnelListVisible, anyTunnelUp) { foreground, listVisible, anyUp ->
+                foreground && listVisible && anyUp
             }.collectLatest { active ->
                 if (!active) return@collectLatest
+                var intervalMs = STATS_POLL_INTERVAL_MS
+                var lastRx = -1L
+                var lastTx = -1L
                 while (isActive) {
                     try {
                         if (powerManager == null || powerManager.isInteractive) {
-                            val active = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
-                            if (active != null)
-                                getTunnelStatistics(active)
+                            val activeTunnel = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
+                            if (activeTunnel != null) {
+                                val stats = getTunnelStatistics(activeTunnel)
+                                // Adaptive: fast while traffic moves,
+                                // backing off while totals stay frozen.
+                                if (stats.totalRx() == lastRx && stats.totalTx() == lastTx) {
+                                    intervalMs = minOf(intervalMs * 2, STATS_POLL_MAX_INTERVAL_MS)
+                                } else {
+                                    intervalMs = STATS_POLL_INTERVAL_MS
+                                    lastRx = stats.totalRx()
+                                    lastTx = stats.totalTx()
+                                }
+                            }
                         }
                     } catch (e: Throwable) {
                         Log.e(TAG, Log.getStackTraceString(e))
                     }
-                    delay(STATS_POLL_INTERVAL_MS)
+                    delay(intervalMs)
                 }
             }
         }
@@ -385,6 +499,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                             lastLoggedConnected = connected
                             // Find the currently active tunnel
                             val activeTunnel = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
+                            if (activeTunnel != null && connected) {
+                                markLastConnected(activeTunnel)
+                                detectCountryOnce(activeTunnel)
+                            }
                             if (activeTunnel != null) {
                                 val newStatus = if (connected) {
                                     ObservableTunnel.ConnectionStatus.CONNECTED
@@ -418,6 +536,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         for (name in present)
             if (!tunnelMap.containsKey(name))
                 addToList(name, null, if (running.contains(name)) Tunnel.State.UP else Tunnel.State.DOWN)
+        anyTunnelUp.value = running.isNotEmpty()
         applicationScope.launch {
             try {
                 val lastUsedName = UserKnobs.lastUsedTunnel.first()
@@ -527,6 +646,13 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 getTunnelState(tunnel)
             }
             // Add the tunnel back to the manager, under whatever name it thinks it has.
+            if (throwable == null && newName != null) {
+                val idx = tunnelOrder.indexOf(oldName)
+                if (idx >= 0) {
+                    tunnelOrder[idx] = newName
+                    persistTunnelOrder()
+                }
+            }
             tunnelMap.add(tunnel)
             if (wasLastUsed)
                 lastUsedTunnel = tunnel
@@ -592,6 +718,9 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             throwable = e
         }
         tunnel.onStateChanged(newState)
+        anyTunnelUp.value = tunnelMap.any { it.state == Tunnel.State.UP }
+        if (newState == Tunnel.State.DOWN)
+            countryAttempted.remove(tunnel.name)
         if (newState == Tunnel.State.UP && pendingConnectedStatus) {
             pendingConnectedStatus = false
             tunnel.onConnectionStatusChanged(ObservableTunnel.ConnectionStatus.CONNECTED)
@@ -762,7 +891,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             var nextWarn = 0
             var zeroRxWarned = false
             while (isActive) {
-                delay(2000)
+                // Fast at first, slower once the wait drags on; the
+                // watcher stops for good on success or after the last
+                // warning, so nothing keeps polling a stable tunnel.
+                val waitedSec = (System.currentTimeMillis() - startedAt) / 1000
+                delay(if (waitedSec < 15) 1000 else 3000)
                 if (tunnel.state != Tunnel.State.UP) return@launch
                 val stats = try {
                     withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
@@ -786,6 +919,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                             QuantityFormatter.formatBytes(stats.totalTx())
                         )
                     )
+                    withContext(Dispatchers.Main.immediate) {
+                        markLastConnected(tunnel)
+                        detectCountryOnce(tunnel)
+                    }
                     return@launch
                 }
                 if (!zeroRxWarned && elapsedSec >= 30 &&
@@ -810,6 +947,160 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     nextWarn++
                     if (nextWarn >= warnAtSec.size) return@launch
                 }
+            }
+        }
+    }
+
+
+    // ---- Exit-IP country flag ----
+    // Detected once after a successful handshake, then cached per
+    // tunnel+server. No periodic checks (battery). Priority:
+    // 1) HTTPS country service through the tunnel, 2) a second service,
+    // 3) a guess from the config name / endpoint host. Unknown -> globe.
+
+    private fun flagEmoji(countryCode: String): String {
+        val cc = countryCode.uppercase()
+        if (cc.length != 2 || cc.any { it !in 'A'..'Z' })
+            return ObservableTunnel.UNKNOWN_FLAG
+        return String(Character.toChars(0x1F1E6 + (cc[0] - 'A'))) +
+            String(Character.toChars(0x1F1E6 + (cc[1] - 'A')))
+    }
+
+    private fun endpointKey(config: Config?): String? {
+        val endpoint = config?.peers?.firstOrNull()?.endpoint?.orElse(null) ?: return null
+        return "${endpoint.host}:${endpoint.port}"
+    }
+
+    /** Applies the cached flag; when the endpoint is known and differs
+     *  from the cached server, the stale flag is dropped to globe. */
+    private fun applyCachedCountry(tunnel: ObservableTunnel, config: Config?) {
+        try {
+            val raw = context.getSharedPreferences(COUNTRY_PREFS, Context.MODE_PRIVATE)
+                .getString(tunnel.name, null) ?: return
+            val parts = raw.split("|")
+            if (parts.size != 2) return
+            val currentEndpoint = endpointKey(config)
+            if (currentEndpoint != null && currentEndpoint != parts[0]) {
+                tunnel.onCountryFlagChanged(ObservableTunnel.UNKNOWN_FLAG)
+                return
+            }
+            tunnel.onCountryFlagChanged(flagEmoji(parts[1]))
+        } catch (_: Throwable) { }
+    }
+
+    private fun fetchCountryCode(url: String, json: Boolean): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = URL(url).openConnection() as HttpURLConnection
+            connection.connectTimeout = 4000
+            connection.readTimeout = 4000
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("User-Agent", "AmneziaWG")
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val body = connection.inputStream.bufferedReader().use { it.readText() }.trim()
+            val code = if (json) JSONObject(body).optString("country") else body
+            code.uppercase().takeIf { it.length == 2 && it.all { c -> c in 'A'..'Z' } }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { connection?.disconnect() } catch (_: Throwable) { }
+        }
+    }
+
+    private fun guessCountryCode(tunnelName: String, endpointHost: String?): String? {
+        val known = setOf(
+            "US", "CA", "DE", "NL", "GB", "FR", "SE", "CH", "JP", "SG", "AU",
+            "IT", "ES", "PL", "FI", "NO", "DK", "AT", "BE", "IE", "CZ", "RO",
+            "BG", "HR", "RS", "UA", "TR", "AE", "IN", "KR", "HK", "TW", "BR",
+            "MX", "AR", "CL", "ZA", "EG", "IL", "SA", "QA", "KW", "OM", "PK",
+            "BD", "ID", "MY", "TH", "VN", "PH", "NZ", "PT", "GR", "HU", "SK",
+            "SI", "LT", "LV", "EE", "IS", "LU", "MT", "CY", "AL", "MK", "ME",
+            "BA", "MD", "GE", "AM", "AZ", "KZ", "UZ", "RU", "CN"
+        )
+        for (token in tunnelName.uppercase().split(Regex("[^A-Z]+"))) {
+            if (token in known) return token
+        }
+        val tld = endpointHost?.substringAfterLast('.', "")?.uppercase()
+        if (tld != null && tld in known) return tld
+        return null
+    }
+
+    /**
+     * One-shot country detection after handshake. Never blocks or breaks
+     * the connection: failures just leave the globe. The full exit IP is
+     * never logged or stored, only the country code.
+     */
+    private fun detectCountryOnce(tunnel: ObservableTunnel) {
+        if (!countryAttempted.add(tunnel.name)) return
+        if (!countryDetecting.add(tunnel.name)) return
+        applicationScope.launch {
+            try {
+                val config = try {
+                    tunnel.getConfigAsync()
+                } catch (_: Throwable) {
+                    null
+                }
+                val endpoint = endpointKey(config)
+                // Cached for this exact server: no network at all.
+                val cached = try {
+                    context.getSharedPreferences(COUNTRY_PREFS, Context.MODE_PRIVATE)
+                        .getString(tunnel.name, null)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (cached != null && endpoint != null) {
+                    val parts = cached.split("|")
+                    if (parts.size == 2 && parts[0] == endpoint) {
+                        withContext(Dispatchers.Main.immediate) {
+                            tunnel.onCountryFlagChanged(flagEmoji(parts[1]))
+                        }
+                        return@launch
+                    }
+                }
+                val endpointHost = config?.peers?.firstOrNull()?.endpoint?.orElse(null)?.host
+                var code: String? = null
+                var path = 0
+                withContext(Dispatchers.IO) {
+                    code = fetchCountryCode("https://ipapi.co/country/", json = false)
+                    if (code != null) path = 1
+                    if (code == null) {
+                        code = fetchCountryCode("https://api.country.is/", json = true)
+                        if (code != null) path = 2
+                    }
+                    if (code == null) {
+                        code = guessCountryCode(tunnel.name, endpointHost)
+                        if (code != null) path = 3
+                    }
+                }
+                val detected = code
+                if (detected == null) {
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(R.string.log_country_unknown, tunnel.name)
+                    )
+                    return@launch
+                }
+                if (endpoint != null) {
+                    try {
+                        context.getSharedPreferences(COUNTRY_PREFS, Context.MODE_PRIVATE)
+                            .edit().putString(tunnel.name, "$endpoint|$detected").apply()
+                    } catch (_: Throwable) { }
+                }
+                AppLog.info(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_country_detected, tunnel.name,
+                        flagEmoji(detected), detected, path
+                    )
+                )
+                withContext(Dispatchers.Main.immediate) {
+                    // Late result still updates list + notification title
+                    // (the traffic thread republishes when the flag changes).
+                    if (tunnelMap.containsKey(tunnel.name))
+                        tunnel.onCountryFlagChanged(flagEmoji(detected))
+                }
+            } finally {
+                countryDetecting.remove(tunnel.name)
             }
         }
     }
@@ -1339,6 +1630,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     companion object {
         private const val TAG = "AmneziaWG/TunnelManager"
         private const val STATS_POLL_INTERVAL_MS = 2000L
+        private const val STATS_POLL_MAX_INTERVAL_MS = 10000L
+        private const val UI_PREFS = "tunnel_ui"
+        private const val KEY_TUNNEL_ORDER = "tunnel_order"
+        private const val KEY_LAST_CONNECTED = "last_connected"
+        private const val COUNTRY_PREFS = "tunnel_country"
         private const val DECOY_TEST_TIMEOUT_MS = 10000L
         private const val DECOY_TEST_PREFS = "decoy_auto_test"
         private const val DECOY_TEST_PENDING_KEY = "pending_original"

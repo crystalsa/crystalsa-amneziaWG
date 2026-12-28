@@ -366,4 +366,7 @@
     <string name="decoy_auto_test_interrupted">تست متوقف شد: تونل متوقف یا حذف شد</string>
     <string name="log_decoy_test_interrupted">تست پکت فریب %1$s با دخالت کاربر متوقف شد</string>
     <string name="log_decoy_test_restored_after_death">پکت‌های فریب اصلی %1$s بعد از تست ناتمام برگردانده شد</string>
+    <string name="tunnel_last_connected">آخرین اتصال</string>
+    <string name="log_country_detected">کشور خروجی %1$s: %2$s %3$s (مسیر %4$d)</string>
+    <string name="log_country_unknown">کشور خروجی %1$s معلوم نشد</string>
 </resources>

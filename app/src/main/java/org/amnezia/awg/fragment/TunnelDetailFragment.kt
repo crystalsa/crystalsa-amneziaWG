@@ -68,7 +68,11 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
             while (timerActive) {
                 if (powerManager == null || powerManager.isInteractive)
                     updateStats()
-                delay(2000)
+                // Battery: wake rarely while the shown tunnel is down;
+                // updateStats itself is a no-op then, this just avoids
+                // waking the CPU every 2 s for nothing.
+                val up = binding?.tunnel?.state == org.amnezia.awg.backend.Tunnel.State.UP
+                delay(if (up) 2000 else 10000)
             }
         }
     }

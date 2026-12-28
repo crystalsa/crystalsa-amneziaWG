@@ -22,6 +22,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.view.ActionMode
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.RecyclerView
+import org.amnezia.awg.databinding.ObservableKeyedRecyclerViewAdapter
 import com.google.android.material.snackbar.Snackbar
 import com.google.zxing.qrcode.QRCodeReader
 import com.journeyapps.barcodescanner.ScanContract
@@ -50,6 +53,7 @@ class TunnelListFragment : BaseFragment() {
     private var actionMode: ActionMode? = null
     private var backPressedCallback: OnBackPressedCallback? = null
     private var binding: TunnelListFragmentBinding? = null
+    private var dragHelperAttached = false
     private val tunnelFileImportResultLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { data ->
         if (data == null) return@registerForActivityResult
         val activity = activity ?: return@registerForActivityResult
@@ -147,6 +151,7 @@ class TunnelListFragment : BaseFragment() {
     }
 
     override fun onDestroyView() {
+        dragHelperAttached = false
         binding = null
         super.onDestroyView()
     }
@@ -205,8 +210,13 @@ class TunnelListFragment : BaseFragment() {
                     }
                 }
                 binding.root.setOnLongClickListener {
-                    actionModeListener.toggleItemChecked(item)
-                    true
+                    if (actionMode != null) {
+                        actionModeListener.toggleItemChecked(item)
+                        true
+                    } else {
+                        // Let ItemTouchHelper start the drag reorder.
+                        false
+                    }
                 }
                 if (actionMode != null)
                     (binding.root as MultiselectableRelativeLayout).setMultiSelected(actionModeListener.checkedItems.contains(item))
@@ -214,6 +224,92 @@ class TunnelListFragment : BaseFragment() {
                     (binding.root as MultiselectableRelativeLayout).setSingleSelected(selectedTunnel == item)
             }
         }
+        attachDragReorder()
+    }
+
+    /**
+     * Long-press drag to reorder tunnels. The order is persisted by
+     * TunnelManager on every move. Holding still without moving enters
+     * multi-select (delete) instead, so both gestures keep working;
+     * inside multi-select mode dragging is disabled.
+     */
+    private fun attachDragReorder() {
+        if (dragHelperAttached) return
+        val recycler = binding?.tunnelList ?: return
+        dragHelperAttached = true
+        val callback = object : ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
+        ) {
+            private var dragStartPosition = RecyclerView.NO_POSITION
+            private var dragMoved = false
+            private var dragTunnel: ObservableTunnel? = null
+
+            override fun isLongPressDragEnabled() = true
+            override fun isItemViewSwipeEnabled() = false
+
+            override fun getMovementFlags(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder
+            ): Int {
+                if (actionMode != null) return 0
+                return makeMovementFlags(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0)
+            }
+
+            override fun onMove(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean {
+                val from = viewHolder.bindingAdapterPosition
+                val to = target.bindingAdapterPosition
+                if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION)
+                    return false
+                Application.getTunnelManager().moveTunnel(from, to)
+                recyclerView.adapter?.notifyItemMoved(from, to)
+                dragMoved = true
+                return true
+            }
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) { }
+
+            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+                super.onSelectedChanged(viewHolder, actionState)
+                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder != null) {
+                    dragStartPosition = viewHolder.bindingAdapterPosition
+                    dragMoved = false
+                    dragTunnel = binding?.tunnels?.getOrNull(dragStartPosition)
+                    (binding?.tunnelList?.adapter as? ObservableKeyedRecyclerViewAdapter<*, *>)
+                        ?.suppressListCallbacks = true
+                    viewHolder.itemView.apply {
+                        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        animate().scaleX(1.02f).scaleY(1.02f).alpha(0.95f).setDuration(120).start()
+                        elevation = 8f
+                    }
+                }
+            }
+
+            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(recyclerView, viewHolder)
+                viewHolder.itemView.apply {
+                    animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start()
+                    elevation = 0f
+                }
+                val adapter = recyclerView.adapter as? ObservableKeyedRecyclerViewAdapter<*, *>
+                adapter?.suppressListCallbacks = false
+                adapter?.notifyDataSetChanged()
+                // Hold without moving: enter multi-select for deletion.
+                val tunnel = dragTunnel
+                if (!dragMoved && actionMode == null && tunnel != null &&
+                    binding?.tunnels?.contains(tunnel) == true
+                ) {
+                    actionModeListener.toggleItemChecked(tunnel)
+                }
+                dragStartPosition = RecyclerView.NO_POSITION
+                dragMoved = false
+                dragTunnel = null
+            }
+        }
+        ItemTouchHelper(callback).attachToRecyclerView(recycler)
     }
 
     private fun showSnackbar(message: CharSequence) {

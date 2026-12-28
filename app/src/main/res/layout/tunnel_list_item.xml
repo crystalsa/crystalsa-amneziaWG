@@ -39,24 +39,71 @@
         android:paddingHorizontal="16dp"
         android:paddingVertical="8dp">
 
+        <View
+            android:id="@+id/tunnel_last_connected_bar"
+            android:layout_width="3dp"
+            android:layout_height="40dp"
+            android:layout_alignParentStart="true"
+            android:layout_centerVertical="true"
+            android:layout_marginStart="-10dp"
+            android:background="@drawable/last_connected_bar"
+            android:visibility="@{item.lastConnected ? android.view.View.VISIBLE : android.view.View.GONE}"
+            tools:visibility="visible" />
+
         <LinearLayout
             android:id="@+id/tunnel_info_layout"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_alignParentStart="true"
             android:layout_centerVertical="true"
             android:layout_toStartOf="@+id/tunnel_switch"
             android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/tunnel_name"
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="@{key}"
-                android:textAppearance="?attr/textAppearanceBodyLarge"
-                tools:text="@sample/interface_names.json/names/names/name" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tunnel_flag"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:text="@{item.countryFlag}"
+                    android:textAppearance="?attr/textAppearanceBodyLarge"
+                    tools:text="🇺🇸" />
+
+                <TextView
+                    android:id="@+id/tunnel_name"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:text="@{key}"
+                    android:textAppearance="?attr/textAppearanceBodyLarge"
+                    tools:text="@sample/interface_names.json/names/names/name" />
+
+                <TextView
+                    android:id="@+id/tunnel_last_connected_chip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/last_connected_chip"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="2dp"
+                    android:singleLine="true"
+                    android:text="@string/tunnel_last_connected"
+                    android:textAppearance="?attr/textAppearanceLabelSmall"
+                    android:textColor="?attr/colorOnPrimaryContainer"
+                    android:visibility="@{item.lastConnected ? android.view.View.VISIBLE : android.view.View.GONE}"
+                    tools:visibility="visible" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/tunnel_status"

@@ -401,4 +401,7 @@
     <string name="decoy_auto_test_interrupted">Test stopped: tunnel was paused or deleted</string>
     <string name="log_decoy_test_interrupted">Decoy test for %1$s stopped by user interference</string>
     <string name="log_decoy_test_restored_after_death">Restored original decoy packets for %1$s after interrupted test</string>
+    <string name="tunnel_last_connected">Last connected</string>
+    <string name="log_country_detected">Exit country for %1$s: %2$s %3$s (path %4$d)</string>
+    <string name="log_country_unknown">Exit country for %1$s could not be determined</string>
 </resources>

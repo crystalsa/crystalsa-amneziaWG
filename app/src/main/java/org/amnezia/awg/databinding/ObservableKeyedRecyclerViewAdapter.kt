@@ -26,6 +26,12 @@ class ObservableKeyedRecyclerViewAdapter<K, E : Keyed<out K>> internal construct
     private var list: ObservableKeyedArrayList<K, E>? = null
     private var rowConfigurationHandler: RowConfigurationHandler<ViewDataBinding, Any>? = null
 
+    /** While a drag reorder is in progress the fragment drives
+     *  notifyItemMoved itself; list-change callbacks (which would call
+     *  notifyDataSetChanged and break the drag) are suppressed. */
+    @Volatile
+    var suppressListCallbacks = false
+
     private fun getItem(position: Int): E? = if (list == null || position < 0 || position >= list!!.size) null else list?.get(position)
 
     override fun getItemCount() = list?.size ?: 0
@@ -70,6 +76,8 @@ class ObservableKeyedRecyclerViewAdapter<K, E : Keyed<out K>> internal construct
 
         override fun onChanged(sender: ObservableList<E>) {
             val adapter = weakAdapter.get()
+            if (adapter != null && adapter.suppressListCallbacks)
+                return
             if (adapter != null)
                 adapter.notifyDataSetChanged()
             else

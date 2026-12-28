@@ -164,6 +164,31 @@ class ObservableTunnel internal constructor(
     var trafficText: String = ""
         private set
 
+    /** Flag emoji of the exit-IP country; globe while unknown. Fixed-width
+     *  slot in the list/notification so the layout never jumps. */
+    @get:Bindable
+    var countryFlag: String = UNKNOWN_FLAG
+        private set
+
+    fun onCountryFlagChanged(flag: String) {
+        if (flag != countryFlag) {
+            countryFlag = flag
+            notifyPropertyChanged(BR.countryFlag)
+        }
+    }
+
+    /** True for the tunnel whose handshake succeeded most recently. */
+    @get:Bindable
+    var lastConnected: Boolean = false
+        private set
+
+    fun onLastConnectedChanged(last: Boolean) {
+        if (last != lastConnected) {
+            lastConnected = last
+            notifyPropertyChanged(BR.lastConnected)
+        }
+    }
+
     private var prevRx = -1L
     private var prevTx = -1L
     private var prevStatsTime = 0L
@@ -214,5 +239,6 @@ class ObservableTunnel internal constructor(
         private const val TAG = "AmneziaWG/ObservableTunnel"
         private const val MIN_STATS_INTERVAL_MS = 500L
         private const val MAX_STATS_INTERVAL_MS = 10_000L
+        const val UNKNOWN_FLAG = "\uD83C\uDF10"
     }
 }
