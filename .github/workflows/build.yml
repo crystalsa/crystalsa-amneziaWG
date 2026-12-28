@@ -144,11 +144,26 @@ jobs:
       env:
         GRADLE_TASK: ${{ steps.cfg.outputs.gradle_task }}
       run: |
-        set -euo pipefail
+        set -uo pipefail
         chmod +x ./gradlew
         # --no-build-cache: a cached previously-signed output must never be
         # reused (it bypassed the restored signing keystore once already).
-        ./gradlew --no-daemon --no-build-cache --stacktrace "${GRADLE_TASK}"
+        # Tee the log and, on failure, republish the real Gradle error
+        # lines as annotations: the job log itself is not always readable
+        # through the API, but annotations are.
+        ./gradlew --no-daemon --no-build-cache --stacktrace "${GRADLE_TASK}" 2>&1 | tee gradle-build.log
+        status=${PIPESTATUS[0]}
+        if [[ "${status}" -ne 0 ]]; then
+          grep -E "^e: |error:|FAILED|What went wrong|Execution failed|Caused by:" -A 3 gradle-build.log \
+            | head -n 60 \
+            | while IFS= read -r line; do
+                esc="${line//%/%25}"
+                esc="${esc//$'\r'/%0D}"
+                echo "::error::${esc}"
+              done
+          echo "::error::Gradle ${GRADLE_TASK} failed with exit code ${status} (see annotations above)"
+          exit "${status}"
+        fi
 
     - name: Locate built artifact
       id: locate
