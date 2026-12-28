@@ -260,8 +260,8 @@ class TunnelListFragment : BaseFragment() {
                 viewHolder: RecyclerView.ViewHolder,
                 target: RecyclerView.ViewHolder
             ): Boolean {
-                val from = viewHolder.bindingAdapterPosition
-                val to = target.bindingAdapterPosition
+                val from = viewHolder.adapterPosition
+                val to = target.adapterPosition
                 if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION)
                     return false
                 Application.getTunnelManager().moveTunnel(from, to)
@@ -275,7 +275,7 @@ class TunnelListFragment : BaseFragment() {
             override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
                 super.onSelectedChanged(viewHolder, actionState)
                 if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder != null) {
-                    dragStartPosition = viewHolder.bindingAdapterPosition
+                    dragStartPosition = viewHolder.adapterPosition
                     dragMoved = false
                     dragTunnel = binding?.tunnels?.let {
                         if (dragStartPosition >= 0 && dragStartPosition < it.size)
