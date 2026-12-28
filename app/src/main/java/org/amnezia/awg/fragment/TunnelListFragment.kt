@@ -277,7 +277,12 @@ class TunnelListFragment : BaseFragment() {
                 if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder != null) {
                     dragStartPosition = viewHolder.bindingAdapterPosition
                     dragMoved = false
-                    dragTunnel = binding?.tunnels?.getOrNull(dragStartPosition)
+                    dragTunnel = binding?.tunnels?.let {
+                        if (dragStartPosition >= 0 && dragStartPosition < it.size)
+                            it.get(dragStartPosition)
+                        else
+                            null
+                    }
                     (binding?.tunnelList?.adapter as? ObservableKeyedRecyclerViewAdapter<*, *>)
                         ?.suppressListCallbacks = true
                     viewHolder.itemView.apply {
