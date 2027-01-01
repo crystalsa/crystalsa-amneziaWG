@@ -94,8 +94,14 @@ class ObservableTunnel internal constructor(
     suspend fun setStateAsync(state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
         if (state != this@ObservableTunnel.state)
             manager.setTunnelState(this@ObservableTunnel, state)
-        else
+        else {
+            // Already down, but an explicit off still cancels a
+            // pending automatic turn-on (network-loss intent). The
+            // backend is not touched, so a pause stays a pause.
+            if (state == Tunnel.State.DOWN)
+                manager.clearTunnelIntent(name)
             this@ObservableTunnel.state
+        }
     }
 
 

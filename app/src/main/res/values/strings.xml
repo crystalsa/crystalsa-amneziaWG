@@ -358,6 +358,12 @@
     <string name="log_event_reconnect_success">Tunnel “%1$s” reconnected after network change</string>
     <string name="log_event_reconnect_skipped">Reconnect of tunnel “%1$s” skipped (paused, off, or network lost)</string>
     <string name="log_event_reconnect_failed">Reconnect of tunnel “%1$s” failed: %2$s</string>
+    <string name="log_event_tunnel_intent_deferred">Tunnel “%1$s” was turned off because the network went away; it will turn back on automatically when the network returns</string>
+    <string name="log_event_tunnel_intent_restored">Tunnel “%1$s” turned back on automatically after the network returned</string>
+    <string name="log_event_watchdog_restart">Tunnel “%1$s” looks dead (last handshake %2$d s ago, sending but receiving nothing); restarting it automatically (attempt %3$d of %4$d)</string>
+    <string name="log_event_watchdog_restart_failed">Automatic restart of tunnel “%1$s” failed: %2$s</string>
+    <string name="log_event_watchdog_gave_up">Tunnel “%1$s” still has no fresh handshake after %2$d automatic restarts; not restarting it again until it recovers or is turned off and on</string>
+    <string name="log_event_watchdog_recovered">Tunnel “%1$s” has a fresh handshake again</string>
     <string name="log_event_decoy_applied">Decoy packets applied to the configuration (%1$d of 5 filled)</string>
     <string name="log_event_config_save_failed">Saving configuration of tunnel “%1$s” failed: %2$s</string>
     <string name="log_event_restore">Restoring previously running tunnel(s)…</string>

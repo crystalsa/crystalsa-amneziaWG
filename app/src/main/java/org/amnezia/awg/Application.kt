@@ -81,7 +81,12 @@ class Application : android.app.Application() {
         }
         if (backend == null) {
             backend = GoBackend(applicationContext)
-            GoBackend.setAlwaysOnCallback { get().applicationScope.launch { get().tunnelManager.restoreState(true) } }
+            GoBackend.setAlwaysOnCallback {
+                get().applicationScope.launch {
+                    get().tunnelManager.restoreState(true)
+                    get().tunnelManager.restoreIntendedTunnelsIfNetworkAvailable()
+                }
+            }
         }
         return backend
     }
@@ -141,10 +146,21 @@ class Application : android.app.Application() {
         }
 
         // Initialize network state monitor for auto-reconnection
-        networkState = NetworkState(applicationContext) { oldType, newType ->
-            Log.i(TAG, "NetworkState callback: Network changed: $oldType -> $newType")
-            onNetworkChange(oldType, newType)
-        }
+        networkState = NetworkState(
+            applicationContext,
+            onNetworkChange = { oldType, newType ->
+                Log.i(TAG, "NetworkState callback: Network changed: $oldType -> $newType")
+                onNetworkChange(oldType, newType)
+            },
+            onInitialNetworkValidated = { type ->
+                // Network was already here at startup and only now
+                // validated: tunnels restored at startup are already
+                // on it (no reconnect), but a tunnel left down waiting
+                // for a network may come up now.
+                Log.i(TAG, "Initial network validated: $type")
+                onNetworkAvailable(reconnectUpTunnels = false)
+            }
+        )
 
         coroutineScope.launch(Dispatchers.IO) {
             try {
@@ -192,22 +208,41 @@ class Application : android.app.Application() {
             AppLog.Category.CONNECTION,
             getString(R.string.log_event_network_changed, oldType.name, newType.name)
         )
+        onNetworkAvailable(reconnectUpTunnels = true)
+    }
 
+    /**
+     * A validated network is available. Up tunnels reconnect onto it
+     * (only on a real change, not initial validation), and tunnels
+     * that are down only because the network went away — remembered
+     * intent, not manually turned off or paused — come back up.
+     */
+    private fun onNetworkAvailable(reconnectUpTunnels: Boolean) {
         networkReconnectJob?.cancel()
         networkReconnectJob = coroutineScope.launch {
             try {
                 kotlinx.coroutines.delay(250)
                 if (networkState.getCurrentNetworkType() == NetworkType.NONE) return@launch
-                val activeTunnels = tunnelManager.getTunnels().filter {
-                    it.state == org.amnezia.awg.backend.Tunnel.State.UP
+                val tunnels = tunnelManager.getTunnels()
+                val activeTunnels = if (reconnectUpTunnels) {
+                    tunnels.filter {
+                        it.state == org.amnezia.awg.backend.Tunnel.State.UP
+                    }
+                } else {
+                    emptyList()
+                }
+                val intendedNames = tunnelManager.intendedTunnelNames()
+                val intendedDownTunnels = tunnels.filter {
+                    it.state != org.amnezia.awg.backend.Tunnel.State.UP &&
+                        it.name in intendedNames
                 }
 
-                if (activeTunnels.isEmpty()) {
-                    Log.d(TAG, "No active tunnels, skipping reconnection")
+                if (activeTunnels.isEmpty() && intendedDownTunnels.isEmpty()) {
+                    Log.d(TAG, "No active or intended tunnels, skipping reconnection")
                     return@launch
                 }
 
-                Log.i(TAG, "Reconnecting ${activeTunnels.size} tunnel(s) after network change: $oldType -> $newType")
+                Log.i(TAG, "Network available: reconnecting ${activeTunnels.size} up tunnel(s), restoring ${intendedDownTunnels.size} intended tunnel(s)")
 
                 for (tunnel in activeTunnels) {
                     try {
@@ -241,6 +276,33 @@ class Application : android.app.Application() {
                         throw e
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed to reconnect tunnel ${tunnel.name}", e)
+                        AppLog.error(
+                            AppLog.Category.CONNECTION,
+                            getString(
+                                R.string.log_event_reconnect_failed,
+                                tunnel.name,
+                                org.amnezia.awg.util.ErrorMessages[e]
+                            )
+                        )
+                    }
+                }
+
+                for (tunnel in intendedDownTunnels) {
+                    // A reconnect above may have downed a tunnel whose
+                    // network then vanished; it is in neither list's
+                    // snapshot as down, so it waits for the next return.
+                    if (networkState.getCurrentNetworkType() == NetworkType.NONE) break
+                    try {
+                        Log.d(TAG, "Restoring intended tunnel after network return: ${tunnel.name}")
+                        val restored = tunnelManager.restoreIntendedTunnel(tunnel) {
+                            networkState.getCurrentNetworkType() != NetworkType.NONE
+                        }
+                        if (!restored)
+                            Log.i(TAG, "Skipped restoring intended tunnel (paused, off, or network lost): ${tunnel.name}")
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to restore intended tunnel ${tunnel.name}", e)
                         AppLog.error(
                             AppLog.Category.CONNECTION,
                             getString(

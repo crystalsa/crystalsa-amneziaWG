@@ -323,6 +323,12 @@
     <string name="log_event_reconnect_success">تونل «%1$s» بعد از تغییر شبکه دوباره وصل شد</string>
     <string name="log_event_reconnect_skipped">اتصال مجدد تونل «%1$s» انجام نشد (متوقف، خاموش یا شبکه قطع)</string>
     <string name="log_event_reconnect_failed">اتصال مجدد تونل «%1$s» ناموفق بود: %2$s</string>
+    <string name="log_event_tunnel_intent_deferred">تونل «%1$s» چون شبکه قطع شد خاموش شد؛ با برگشت شبکه خودش دوباره روشن می‌شود</string>
+    <string name="log_event_tunnel_intent_restored">تونل «%1$s» بعد از برگشت شبکه خودش دوباره روشن شد</string>
+    <string name="log_event_watchdog_restart">تونل «%1$s» ظاهراً مرده است (آخرین هندشیک %2$d ثانیه پیش، ارسال دارد ولی دریافتی ندارد)؛ خودش دوباره راه‌اندازی می‌شود (تلاش %3$d از %4$d)</string>
+    <string name="log_event_watchdog_restart_failed">راه‌اندازی خودکار تونل «%1$s» ناموفق بود: %2$s</string>
+    <string name="log_event_watchdog_gave_up">تونل «%1$s» بعد از %2$d راه‌اندازی خودکار هنوز هندشیک تازه ندارد؛ تا وقتی خودش درست نشود یا خاموش و روشنش نکنی دوباره راه‌اندازی نمی‌شود</string>
+    <string name="log_event_watchdog_recovered">تونل «%1$s» دوباره هندشیک تازه دارد</string>
     <string name="log_event_decoy_applied">پکت‌های فریب روی کانفیگ اعمال شد (%1$d از ۵ پر شده)</string>
     <string name="log_event_config_save_failed">ذخیره کانفیگ تونل «%1$s» ناموفق بود: %2$s</string>
     <string name="log_event_restore">در حال برگرداندن تونل‌های روشن قبلی…</string>

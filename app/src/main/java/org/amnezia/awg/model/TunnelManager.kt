@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.util.Log
 import android.widget.Toast
@@ -107,6 +108,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     // Handshake watcher for the tunnel currently coming up (one at a time).
     private var handshakeJob: Job? = null
     private val decoyTestRunning = AtomicBoolean(false)
+    // Per-tunnel handshake watchdog jobs (see runHandshakeWatchdog).
+    private val watchdogJobs = mutableMapOf<String, Job>()
+    // When each tunnel last came up; the watchdog's grace period for a
+    // handshake is measured from here after a (re)start.
+    private val lastTunnelUpAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val tunnelIntentLock = Any()
 
     fun onUiStarted() {
         if (foregroundUiCount.incrementAndGet() > 0)
@@ -281,6 +288,9 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                             .remove(KEY_LAST_CONNECTED).apply()
                     } catch (_: Throwable) { }
                 }
+                clearTunnelIntent(tunnel.name)
+                stopHandshakeWatchdog(tunnel.name)
+                lastTunnelUpAt.remove(tunnel.name)
                 AppLog.info(
                     AppLog.Category.TUNNEL,
                     context.getString(R.string.log_event_tunnel_deleted, tunnel.name)
@@ -375,6 +385,19 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             }
 
             override fun onTunnelStateChangedFromNotification(tunnel: Tunnel, newState: Tunnel.State) {
+                // Pause/disconnect/revoke from the notification (or the
+                // VpnService going away) is an explicit off: no pending
+                // auto-up and no watchdog. Resume is an explicit on.
+                if (newState == Tunnel.State.DOWN) {
+                    clearTunnelIntent(tunnel.name)
+                    stopHandshakeWatchdog(tunnel.name)
+                } else if (newState == Tunnel.State.UP) {
+                    lastTunnelUpAt[tunnel.name] = System.currentTimeMillis()
+                    if (!decoyTestRunning.get()) {
+                        rememberTunnelIntent(tunnel.name)
+                        tunnelMap[tunnel.name]?.let { startHandshakeWatchdog(it) }
+                    }
+                }
                 val paused = newState == Tunnel.State.DOWN &&
                     (try {
                         (runBlocking { getBackend() } as? GoBackend)?.isTunnelPaused(tunnel.name)
@@ -545,6 +568,20 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 haveLoaded = true
                 restoreDecoyTestOriginalIfNeeded()
                 restoreState(true)
+                // Tunnels already up (survived process death or just
+                // restored): watch their handshakes too.
+                for (tunnel in tunnelMap.filter { it.state == Tunnel.State.UP }) {
+                    lastTunnelUpAt.putIfAbsent(tunnel.name, System.currentTimeMillis())
+                    if (!decoyTestRunning.get()) {
+                        rememberTunnelIntent(tunnel.name)
+                        startHandshakeWatchdog(tunnel)
+                    }
+                }
+                // A tunnel left down only because the network went away
+                // (same boot, not manually turned off/paused) comes
+                // back if a validated network is already here; if not,
+                // the network callback retries when one returns.
+                restoreIntendedTunnelsIfNetworkAvailable()
             } finally {
                 haveLoaded = true
                 tunnels.complete(tunnelMap)
@@ -652,6 +689,15 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     tunnelOrder[idx] = newName
                     persistTunnelOrder()
                 }
+                // Pending auto-up and the watchdog follow the new name.
+                if (hasTunnelIntent(oldName)) {
+                    clearTunnelIntent(oldName)
+                    rememberTunnelIntent(newName)
+                }
+                stopHandshakeWatchdog(oldName)
+                lastTunnelUpAt.remove(oldName)?.let { lastTunnelUpAt[newName] = it }
+                if (tunnel.state == Tunnel.State.UP && !decoyTestRunning.get())
+                    startHandshakeWatchdog(tunnel)
             }
             tunnelMap.add(tunnel)
             if (wasLastUsed)
@@ -676,13 +722,39 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
+        val effectiveState = if (state == Tunnel.State.TOGGLE) {
+            if (tunnel.state == Tunnel.State.UP) Tunnel.State.DOWN else Tunnel.State.UP
+        } else state
+        if (effectiveState == Tunnel.State.DOWN) {
+            // Explicit off (UI, tile, remote intent, decoy test): the
+            // tunnel must not come back by itself, and its handshake
+            // watchdog stops. Cleared before the lock so a queued
+            // automatic restart cannot resurrect it afterwards.
+            clearTunnelIntent(tunnel.name)
+            stopHandshakeWatchdog(tunnel.name)
+        }
         // An explicit user on/off invalidates stale queued notification
         // actions (e.g. a disconnect tapped before this turn-on) and must
         // not wait behind a pending resume's DNS retries.
         (getBackend() as? GoBackend)?.requestCancelPendingUp(tunnel.name)
-        operationMutex.withLock {
+        val result = operationMutex.withLock {
             setTunnelStateLocked(tunnel, state)
         }
+        if (result == Tunnel.State.UP && !decoyTestRunning.get()) {
+            // Explicit on: remember the intent (so a network-loss
+            // downing can undo itself) and watch the handshake. During
+            // the decoy auto-test neither happens per candidate; the
+            // test restores intent/watchdog when it finishes.
+            rememberTunnelIntent(tunnel.name)
+            startHandshakeWatchdog(tunnel)
+        } else if (effectiveState == Tunnel.State.DOWN && tunnel.state == Tunnel.State.UP
+            && !decoyTestRunning.get()
+        ) {
+            // Turning off failed and the tunnel is still up: keep
+            // watching it (the intent stays cleared; the user said off).
+            startHandshakeWatchdog(tunnel)
+        }
+        result
     }
 
     // Caller must hold operationMutex. NonCancellable: if the caller's
@@ -749,6 +821,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         )
         if (newState == Tunnel.State.DOWN)
             lastLoggedConnected = false
+        if (newState == Tunnel.State.UP)
+            lastTunnelUpAt[tunnel.name] = System.currentTimeMillis()
         if (newState == Tunnel.State.UP && state == Tunnel.State.UP)
             watchHandshake(tunnel)
         return newState
@@ -1232,6 +1306,382 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         return steps
     }
 
+    // ---- "Tunnel should be on" intent ----
+    // Remembered (SharedPreferences, commit() so process death cannot
+    // lose it) whenever a tunnel is turned on, and cleared by every
+    // explicit off: manual disconnect, pause, delete, VpnService
+    // revoke. If an automatic reconnect/watchdog restart downs the
+    // tunnel and the network is gone, the intent is what brings it
+    // back when a validated network returns. An intent from before a
+    // reboot (BOOT_COUNT changed) or older than a day is discarded:
+    // after a reboot only the existing restoreState mechanism may
+    // turn tunnels on, never this.
+
+    private fun currentBootCount(): Int = try {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    } catch (_: Throwable) {
+        -1
+    }
+
+    private fun loadTunnelIntentsLocked(): JSONObject = try {
+        val raw = context.getSharedPreferences(INTENT_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_TUNNEL_INTENTS, null)
+        if (raw == null) JSONObject() else JSONObject(raw)
+    } catch (_: Throwable) {
+        JSONObject()
+    }
+
+    private fun storeTunnelIntentsLocked(intents: JSONObject) {
+        try {
+            context.getSharedPreferences(INTENT_PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_TUNNEL_INTENTS, intents.toString()).commit()
+        } catch (_: Throwable) { }
+    }
+
+    private fun rememberTunnelIntent(name: String) {
+        synchronized(tunnelIntentLock) {
+            val intents = loadTunnelIntentsLocked()
+            intents.put(
+                name,
+                JSONObject()
+                    .put("t", System.currentTimeMillis())
+                    .put("b", currentBootCount())
+            )
+            storeTunnelIntentsLocked(intents)
+        }
+    }
+
+    /** Explicit off: forget any pending automatic turn-on. */
+    fun clearTunnelIntent(name: String) {
+        synchronized(tunnelIntentLock) {
+            val intents = loadTunnelIntentsLocked()
+            if (intents.has(name)) {
+                intents.remove(name)
+                storeTunnelIntentsLocked(intents)
+            }
+        }
+    }
+
+    /** Valid intent names, pruning rebooted/expired entries. */
+    fun intendedTunnelNames(): Set<String> {
+        synchronized(tunnelIntentLock) {
+            val intents = loadTunnelIntentsLocked()
+            val bootCount = currentBootCount()
+            val now = System.currentTimeMillis()
+            val valid = mutableSetOf<String>()
+            var pruned = false
+            val keys = intents.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val entry = intents.optJSONObject(name)
+                val savedAt = entry?.optLong("t", 0L) ?: 0L
+                val savedBoot = entry?.optInt("b", -1) ?: -1
+                val rebooted = bootCount > 0 && savedBoot > 0 && savedBoot != bootCount
+                val expired = savedAt <= 0L || now - savedAt > INTENT_MAX_AGE_MS
+                if (rebooted || expired) {
+                    pruned = true
+                } else {
+                    valid += name
+                }
+            }
+            if (pruned) {
+                val kept = JSONObject()
+                for (name in valid)
+                    kept.put(name, intents.optJSONObject(name))
+                storeTunnelIntentsLocked(kept)
+            }
+            return valid
+        }
+    }
+
+    fun hasTunnelIntent(name: String): Boolean = name in intendedTunnelNames()
+
+    private fun hasValidatedUnderlyingNetwork(): Boolean = try {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        cm?.allNetworks?.any { network ->
+            val caps = cm.getNetworkCapabilities(network)
+            caps != null &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+        } == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Brings back a tunnel that is down only because the network went
+     * away (intent remembered, not paused, decoy test not running).
+     * Returns false when skipped; the intent is kept unless the tunnel
+     * turned out to be paused, which is an explicit off.
+     */
+    suspend fun restoreIntendedTunnel(
+        tunnel: ObservableTunnel,
+        isNetworkAvailable: () -> Boolean
+    ): Boolean = withContext(Dispatchers.Main.immediate) {
+        operationMutex.withLock {
+            if (decoyTestRunning.get() || tunnel.state == Tunnel.State.UP)
+                return@withLock false
+            if (!hasTunnelIntent(tunnel.name))
+                return@withLock false
+            val backend = getBackend()
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name)) {
+                clearTunnelIntent(tunnel.name)
+                return@withLock false
+            }
+            if (!isNetworkAvailable())
+                return@withLock false
+            setTunnelStateLocked(tunnel, Tunnel.State.UP)
+            rememberTunnelIntent(tunnel.name)
+            startHandshakeWatchdog(tunnel)
+            AppLog.info(
+                AppLog.Category.CONNECTION,
+                context.getString(R.string.log_event_tunnel_intent_restored, tunnel.name)
+            )
+            true
+        }
+    }
+
+    /** After process (re)start / always-on re-enable: restore intended
+     *  tunnels if a validated network is already present. Without one,
+     *  the network callback retries when it returns. */
+    suspend fun restoreIntendedTunnelsIfNetworkAvailable() {
+        val names = intendedTunnelNames()
+        if (names.isEmpty() || decoyTestRunning.get())
+            return
+        if (!hasValidatedUnderlyingNetwork())
+            return
+        for (tunnel in tunnelMap.filter { it.name in names && it.state != Tunnel.State.UP }) {
+            try {
+                restoreIntendedTunnel(tunnel) { hasValidatedUnderlyingNetwork() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to restore intended tunnel ${tunnel.name}", e)
+                AppLog.error(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_event_reconnect_failed, tunnel.name, ErrorMessages[e]
+                    )
+                )
+            }
+        }
+    }
+
+    // ---- Handshake watchdog ----
+    // While a tunnel is up, sample backend statistics every
+    // WATCHDOG_POLL_MS. If the last handshake is older than
+    // WATCHDOG_STALE_SEC and tx grew since the previous sample while
+    // rx stayed flat, the tunnel is sending into a void: restart it
+    // (down/up under the operation lock), at most
+    // WATCHDOG_MAX_RESTARTS times per incident with doubling backoff.
+    // A fresh handshake resets the attempt count. No wake lock: the
+    // delay simply stretches while the device sleeps, which is fine
+    // because a sleeping device is not sending either. The watchdog
+    // stops when the tunnel goes down or is paused, is cancelled on
+    // manual disconnect, and never touches a tunnel while the decoy
+    // auto-test runs.
+
+    private fun startHandshakeWatchdog(tunnel: ObservableTunnel) {
+        if (decoyTestRunning.get())
+            return
+        synchronized(watchdogJobs) {
+            if (watchdogJobs[tunnel.name]?.isActive == true)
+                return
+            val job = applicationScope.launch { runHandshakeWatchdog(tunnel) }
+            watchdogJobs[tunnel.name] = job
+            job.invokeOnCompletion {
+                synchronized(watchdogJobs) {
+                    if (watchdogJobs[tunnel.name] === job)
+                        watchdogJobs.remove(tunnel.name)
+                }
+            }
+        }
+    }
+
+    private fun stopHandshakeWatchdog(name: String) {
+        synchronized(watchdogJobs) {
+            watchdogJobs.remove(name)?.cancel()
+        }
+    }
+
+    private suspend fun runHandshakeWatchdog(tunnel: ObservableTunnel) {
+        var prevRx = -1L
+        var prevTx = -1L
+        var attempts = 0
+        var gaveUpLogged = false
+        var recoveryPending = false
+        while (true) {
+            delay(WATCHDOG_POLL_MS)
+            if (decoyTestRunning.get()) {
+                prevRx = -1L
+                prevTx = -1L
+                continue
+            }
+            if (tunnel.state != Tunnel.State.UP)
+                return
+            val backend = try {
+                getBackend()
+            } catch (_: Throwable) {
+                continue
+            }
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+                return
+            val stats = try {
+                withContext(Dispatchers.IO) { backend.getStatistics(tunnel) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                continue
+            }
+            if (tunnel.state != Tunnel.State.UP)
+                return
+            val latestHandshake = stats.peers().maxOfOrNull {
+                stats.peer(it)?.latestHandshakeEpochMillis ?: 0L
+            } ?: 0L
+            val now = System.currentTimeMillis()
+            // Grace from the last (re)start: a handshake from before
+            // it does not count, and a fresh tunnel gets the full
+            // stale window to handshake for the first time.
+            val upSince = lastTunnelUpAt[tunnel.name] ?: now
+            val handshakeAgeSec =
+                ((now - maxOf(latestHandshake, upSince)) / 1000).coerceAtLeast(0)
+            val rx = stats.totalRx()
+            val tx = stats.totalTx()
+            if (handshakeAgeSec <= WATCHDOG_STALE_SEC) {
+                if (recoveryPending) {
+                    recoveryPending = false
+                    AppLog.info(
+                        AppLog.Category.CONNECTION,
+                        context.getString(R.string.log_event_watchdog_recovered, tunnel.name)
+                    )
+                }
+                attempts = 0
+                gaveUpLogged = false
+                prevRx = rx
+                prevTx = tx
+                continue
+            }
+            val sendingButNotReceiving = prevTx >= 0 && tx > prevTx && rx == prevRx
+            prevRx = rx
+            prevTx = tx
+            if (!sendingButNotReceiving)
+                continue
+            if (attempts >= WATCHDOG_MAX_RESTARTS) {
+                if (!gaveUpLogged) {
+                    gaveUpLogged = true
+                    recoveryPending = true
+                    AppLog.warn(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_event_watchdog_gave_up,
+                            tunnel.name, WATCHDOG_MAX_RESTARTS
+                        )
+                    )
+                }
+                continue
+            }
+            attempts++
+            recoveryPending = true
+            AppLog.warn(
+                AppLog.Category.CONNECTION,
+                context.getString(
+                    R.string.log_event_watchdog_restart,
+                    tunnel.name, handshakeAgeSec, attempts, WATCHDOG_MAX_RESTARTS
+                )
+            )
+            val restarted = try {
+                restartTunnelFromWatchdog(tunnel)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.error(
+                    AppLog.Category.CONNECTION,
+                    context.getString(
+                        R.string.log_event_watchdog_restart_failed,
+                        tunnel.name, ErrorMessages[e]
+                    )
+                )
+                false
+            }
+            if (!restarted) {
+                if (tunnel.state == Tunnel.State.UP) {
+                    // Still up (e.g. decoy test started): keep
+                    // watching with a fresh baseline.
+                    prevRx = -1L
+                    prevTx = -1L
+                    continue
+                }
+                // Down. If the intent is still remembered (the up
+                // half failed, or the network vanished mid-restart),
+                // retry once after backoff while a validated network
+                // is present; otherwise the intent waits for the
+                // network's return and this watchdog is done. A
+                // manual off/pause clears the intent, so it is never
+                // overridden here.
+                if (!hasTunnelIntent(tunnel.name) || decoyTestRunning.get())
+                    return
+                delay(WATCHDOG_BACKOFF_MS shl (attempts - 1))
+                val restored = try {
+                    restoreIntendedTunnel(tunnel) { hasValidatedUnderlyingNetwork() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.error(
+                        AppLog.Category.CONNECTION,
+                        context.getString(
+                            R.string.log_event_watchdog_restart_failed,
+                            tunnel.name, ErrorMessages[e]
+                        )
+                    )
+                    false
+                }
+                if (!restored)
+                    return
+                prevRx = -1L
+                prevTx = -1L
+                continue
+            }
+            // Counters reset on restart: fresh baseline, and back off
+            // (60 s, 120 s, 240 s) before judging it again.
+            prevRx = -1L
+            prevTx = -1L
+            delay(WATCHDOG_BACKOFF_MS shl (attempts - 1))
+        }
+    }
+
+    private suspend fun restartTunnelFromWatchdog(
+        tunnel: ObservableTunnel
+    ): Boolean = withContext(Dispatchers.Main.immediate) {
+        operationMutex.withLock {
+            if (decoyTestRunning.get() || tunnel.state != Tunnel.State.UP)
+                return@withLock false
+            val backend = getBackend()
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+                return@withLock false
+            val generation = (backend as? GoBackend)?.getTunnelStateGeneration(tunnel.name)
+            rememberTunnelIntent(tunnel.name)
+            setTunnelStateLocked(tunnel, Tunnel.State.DOWN)
+            delay(500)
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name)) {
+                clearTunnelIntent(tunnel.name)
+                return@withLock false
+            }
+            // A stop/delete/disconnect tapped during the wait bumps
+            // the generation; do not bring the tunnel back up ahead
+            // of it (that action clears the intent itself).
+            if (generation != null && backend is GoBackend
+                    && backend.getTunnelStateGeneration(tunnel.name) != generation)
+                return@withLock false
+            if (decoyTestRunning.get())
+                return@withLock false
+            setTunnelStateLocked(tunnel, Tunnel.State.UP)
+            rememberTunnelIntent(tunnel.name)
+            true
+        }
+    }
+
     /**
      * Automatic reconnect after a network change. The whole down/wait/up
      * sequence holds the operation lock, so a Pause tapped meanwhile is
@@ -1244,24 +1694,42 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         isNetworkAvailable: () -> Boolean
     ): Boolean = withContext(Dispatchers.Main.immediate) {
         operationMutex.withLock {
+            if (decoyTestRunning.get())
+                return@withLock false
             val backend = getBackend()
             if (tunnel.state != Tunnel.State.UP)
                 return@withLock false
             if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
                 return@withLock false
             val generation = (backend as? GoBackend)?.getTunnelStateGeneration(tunnel.name)
+            // The tunnel should stay on: remember that before downing
+            // it, so if the network vanishes mid-reconnect the intent
+            // brings it back when a network returns instead of the
+            // tunnel staying off for good.
+            rememberTunnelIntent(tunnel.name)
             setTunnelStateLocked(tunnel, Tunnel.State.DOWN)
             delay(500)
-            if (!isNetworkAvailable())
+            if (!isNetworkAvailable()) {
+                AppLog.warn(
+                    AppLog.Category.CONNECTION,
+                    context.getString(R.string.log_event_tunnel_intent_deferred, tunnel.name)
+                )
                 return@withLock false
-            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name))
+            }
+            if (backend is GoBackend && backend.isTunnelPaused(tunnel.name)) {
+                clearTunnelIntent(tunnel.name)
                 return@withLock false
+            }
             // A stop/delete/disconnect tapped during the wait bumps the
             // generation; do not bring the tunnel back up ahead of it.
             if (generation != null && backend is GoBackend
                     && backend.getTunnelStateGeneration(tunnel.name) != generation)
                 return@withLock false
+            // If this up throws, the intent stays remembered and the
+            // next network return retries via restoreIntendedTunnel.
             setTunnelStateLocked(tunnel, Tunnel.State.UP)
+            rememberTunnelIntent(tunnel.name)
+            startHandshakeWatchdog(tunnel)
             true
         }
     }
@@ -1398,6 +1866,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         var originalConfig: Config? = null
         var restored = false
         var otherWasUp: ObservableTunnel? = null
+        // The test's own on/off cycling must not erase a pre-existing
+        // "should be on" intent; restored in the finally below.
+        var intentBeforeTest = false
+        var otherIntentBeforeTest = false
         suspend fun restoreOriginal() {
             if (restored) return
             restored = true
@@ -1449,9 +1921,13 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 candidates += DecoyCandidate(family.name, DecoyPacketGenerator.generate(family))
             val distinct = candidates.distinctBy { it.packets }
 
+            intentBeforeTest = hasTunnelIntent(tunnel.name)
             // Only one tunnel can be up; turn any other (or this) tunnel off.
             for (other in tunnelMap.filter { it.state == Tunnel.State.UP }) {
-                if (other !== tunnel) otherWasUp = other
+                if (other !== tunnel) {
+                    otherWasUp = other
+                    otherIntentBeforeTest = hasTunnelIntent(other.name)
+                }
                 setTunnelState(other, Tunnel.State.DOWN)
                 if (other !== tunnel) {
                     val line = context.getString(R.string.decoy_auto_test_other_down, other.name)
@@ -1582,6 +2058,24 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             return DecoyAutoTestResult(null, null, null, true, lines)
         } finally {
             decoyTestRunning.set(false)
+            // Candidate on/off cycling skipped intent/watchdog; settle
+            // both from the final state, preserving a pre-test intent
+            // for a tunnel the test left down.
+            if (tunnel.state == Tunnel.State.UP) {
+                rememberTunnelIntent(tunnel.name)
+                startHandshakeWatchdog(tunnel)
+            } else if (intentBeforeTest) {
+                rememberTunnelIntent(tunnel.name)
+            }
+            val other = otherWasUp
+            if (other != null && other !== tunnel) {
+                if (other.state == Tunnel.State.UP) {
+                    rememberTunnelIntent(other.name)
+                    startHandshakeWatchdog(other)
+                } else if (otherIntentBeforeTest) {
+                    rememberTunnelIntent(other.name)
+                }
+            }
         }
     }
 
@@ -1638,5 +2132,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         private const val DECOY_TEST_TIMEOUT_MS = 10000L
         private const val DECOY_TEST_PREFS = "decoy_auto_test"
         private const val DECOY_TEST_PENDING_KEY = "pending_original"
+        private const val INTENT_PREFS = "tunnel_intent"
+        private const val KEY_TUNNEL_INTENTS = "intents"
+        private const val INTENT_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+        private const val WATCHDOG_POLL_MS = 45_000L
+        private const val WATCHDOG_STALE_SEC = 180L
+        private const val WATCHDOG_MAX_RESTARTS = 3
+        private const val WATCHDOG_BACKOFF_MS = 60_000L
     }
 }

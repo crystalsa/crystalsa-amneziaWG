@@ -3,6 +3,7 @@
     <string name="traffic_channel_name">ترافیک اتصال</string>
     <string name="traffic_channel_description">سرعت زنده دانلود و آپلود هنگام اتصال</string>
     <string name="traffic_connected">متصل</string>
+    <string name="traffic_connecting">در حال اتصال…</string>
     <string name="traffic_pause">توقف موقت</string>
     <string name="traffic_resume">ادامه</string>
     <string name="traffic_disconnect">قطع اتصال</string>

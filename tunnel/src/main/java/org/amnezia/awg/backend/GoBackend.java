@@ -14,6 +14,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
@@ -185,6 +186,18 @@ public final class GoBackend implements Backend {
             manager.cancel(VpnService.TRAFFIC_NOTIFICATION_ID);
     }
 
+    /**
+     * Starts the VPN service as a foreground service where supported. The
+     * service calls startForeground immediately in onStartCommand, well
+     * within the system's deadline.
+     */
+    private static void startVpnService(final Context context, final Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            context.startForegroundService(intent);
+        else
+            context.startService(intent);
+    }
+
     /** Starts the service just to (re)post the paused notification, e.g.
      *  after process death or a rename while the service was not running. */
     static void requestShowPausedNotification(final Context context, final String tunnelName) {
@@ -192,7 +205,7 @@ public final class GoBackend implements Backend {
             final Intent intent = new Intent(context, VpnService.class)
                     .setAction(VpnService.ACTION_SHOW_PAUSED)
                     .putExtra(VpnService.EXTRA_TUNNEL_NAME, tunnelName);
-            context.startService(intent);
+            startVpnService(context, intent);
         } catch (final Exception e) {
             Log.w(TAG, "Unable to republish paused notification", e);
         }
@@ -485,8 +498,8 @@ public final class GoBackend implements Backend {
                     Log.e(TAG, "Failed to stop deleted tunnel", e);
                 }
             } else if (isPausedTarget && currentTunnel == null) {
-                stopTrafficNotification();
-                stopServiceIfRunning();
+                stopTrafficPolling();
+                stopForegroundNotificationAndService();
             }
         }
     }
@@ -699,8 +712,8 @@ public final class GoBackend implements Backend {
                         || (pausedTunnelName != null && pausedTunnelName.equals(tunnel.getName()))
                         || tunnel.getName().equals(getPersistedPausedTunnelName(context))) {
                     clearPausedStateLocked();
-                    stopTrafficNotification();
-                    stopServiceIfRunning();
+                    stopTrafficPolling();
+                    stopForegroundNotificationAndService();
                 }
             }
             return getState(tunnel);
@@ -715,6 +728,9 @@ public final class GoBackend implements Backend {
         if (state == State.UP) {
             pendingUpThread = Thread.currentThread();
             pendingUpTunnelName = tunnel.getName();
+            VpnService service = null;
+            boolean serviceStartRequested = false;
+            boolean connectingNotificationPosted = false;
             try {
                 throwIfUpCancelled(tunnel.getName(), expectedGeneration);
                 if (config == null)
@@ -726,10 +742,10 @@ public final class GoBackend implements Backend {
                 if (!nativeLibraryAvailable)
                     throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, -1);
 
-                final VpnService service;
                 if (!vpnService.isDone()) {
                     Log.d(TAG, "Requesting to start VpnService");
-                    context.startService(new Intent(context, VpnService.class));
+                    serviceStartRequested = true;
+                    startVpnService(context, new Intent(context, VpnService.class));
                 }
 
                 final long serviceWaitMs = dnsDeadlineMs > 0
@@ -753,6 +769,12 @@ public final class GoBackend implements Backend {
                 }
                 connectedTunnel = null;
                 clearStatisticsCache();
+
+                // Go foreground immediately, before the slow DNS work below:
+                // the connecting notification is replaced in place (same id)
+                // by the live traffic notification once the tunnel is up.
+                connectingNotificationPosted = true;
+                service.showConnectingNotification(tunnel.getName());
 
                 dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
                     throwIfUpCancelled(tunnel.getName(), expectedGeneration);
@@ -869,6 +891,29 @@ public final class GoBackend implements Backend {
                 } catch (final RuntimeException e) {
                     Log.w(TAG, "Failed to start traffic notification", e);
                 }
+            } catch (final Exception e) {
+                // Activation failed: do not leave a stale "connecting"
+                // foreground notification behind. A paused tunnel keeps its
+                // foreground paused notification; otherwise drop foreground
+                // (the service itself is left for the next attempt, as
+                // before). A tunnel that did come up keeps its notification.
+                if (currentTunnel == null && (connectingNotificationPosted || serviceStartRequested)) {
+                    VpnService failedService = service;
+                    if (failedService == null && vpnService.isDone()) {
+                        try {
+                            failedService = vpnService.get(0, TimeUnit.NANOSECONDS);
+                        } catch (final Exception ignored) { }
+                    }
+                    if (failedService != null) {
+                        final String pausedName = pausedTunnelName != null
+                                ? pausedTunnelName : getPersistedPausedTunnelName(context);
+                        if (pausedName != null)
+                            failedService.showPausedNotification(pausedName, null);
+                        else
+                            failedService.removeForegroundNotification();
+                    }
+                }
+                throw e;
             } finally {
                 if (pendingUpThread == Thread.currentThread()) {
                     pendingUpThread = null;
@@ -883,16 +928,18 @@ public final class GoBackend implements Backend {
                 }
                 // Handle already gone but state not synced; sync it below.
                 stopStatusJob();
-                stopTrafficNotification();
+                stopTrafficPolling();
                 currentTunnel = null;
                 currentConfig = null;
                 connectedTunnel = null;
                 clearStatisticsCache();
+                // Pause keeps the service foreground with its paused
+                // notification; a full disconnect drops foreground.
                 if (!keepServiceForPause)
-                    stopServiceIfRunning();
+                    stopForegroundNotificationAndService();
             } else {
                 stopStatusJob();
-                stopTrafficNotification();
+                stopTrafficPolling();
                 final int handleToClose = currentTunnelHandle;
                 currentTunnel = null;
                 currentTunnelHandle = -1;
@@ -902,7 +949,7 @@ public final class GoBackend implements Backend {
                 if (nativeLibraryAvailable)
                     awgTurnOff(handleToClose);
                 if (!keepServiceForPause)
-                    stopServiceIfRunning();
+                    stopForegroundNotificationAndService();
             }
         }
 
@@ -921,7 +968,7 @@ public final class GoBackend implements Backend {
     private void showPausedFailureNotificationLocked(final String tunnelName) {
         try {
             if (!vpnService.isDone())
-                context.startService(new Intent(context, VpnService.class));
+                startVpnService(context, new Intent(context, VpnService.class));
             final VpnService service = vpnService.get(1, TimeUnit.SECONDS);
             service.setOwner(this);
             service.showPausedNotification(
@@ -1007,8 +1054,8 @@ public final class GoBackend implements Backend {
                 if (delegate != null)
                     delegate.onNotificationActionFailed(tunnel.getName(), "pause", e);
                 clearPausedStateLocked();
-                stopTrafficNotification();
-                stopServiceIfRunning();
+                stopTrafficPolling();
+                stopForegroundNotificationAndService();
             } finally {
                 keepServiceForPause = false;
             }
@@ -1029,8 +1076,8 @@ public final class GoBackend implements Backend {
                 targetName = targetTunnel.getName();
             if (targetName == null) {
                 clearPausedStateLocked();
-                stopTrafficNotification();
-                stopServiceIfRunning();
+                stopTrafficPolling();
+                stopForegroundNotificationAndService();
                 return;
             }
             if (expectedName != null && !expectedName.equals(targetName))
@@ -1050,8 +1097,8 @@ public final class GoBackend implements Backend {
                     if (e.isTunnelDeleted()) {
                         Log.w(TAG, "Paused tunnel \"" + targetName + "\" was deleted; clearing paused state");
                         clearPausedStateLocked();
-                        stopTrafficNotification();
-                        stopServiceIfRunning();
+                        stopTrafficPolling();
+                        stopForegroundNotificationAndService();
                     } else {
                         // Transient config read error must not lose the pause.
                         Log.e(TAG, "Failed to read paused tunnel config; keeping paused state", e);
@@ -1071,8 +1118,8 @@ public final class GoBackend implements Backend {
                     // Tunnel was deleted while paused
                     Log.w(TAG, "Paused tunnel \"" + targetName + "\" no longer exists; clearing paused notification");
                     clearPausedStateLocked();
-                    stopTrafficNotification();
-                    stopServiceIfRunning();
+                    stopTrafficPolling();
+                    stopForegroundNotificationAndService();
                     return;
                 }
                 targetTunnel = resolved.tunnel;
@@ -1141,8 +1188,8 @@ public final class GoBackend implements Backend {
                     if (delegate != null)
                         delegate.onTunnelStateChangedFromNotification(tunnel, State.DOWN);
                 } else {
-                    stopTrafficNotification();
-                    stopServiceIfRunning();
+                    stopTrafficPolling();
+                    stopForegroundNotificationAndService();
                     if (delegate != null && paused != null)
                         delegate.onTunnelStateChangedFromNotification(paused, State.DOWN);
                 }
@@ -1151,8 +1198,8 @@ public final class GoBackend implements Backend {
                 final TunnelControlDelegate delegate = controlDelegate;
                 if (delegate != null && targetName != null)
                     delegate.onNotificationActionFailed(targetName, "disconnect", e);
-                stopTrafficNotification();
-                stopServiceIfRunning();
+                stopTrafficPolling();
+                stopForegroundNotificationAndService();
             }
         }
     }
@@ -1160,7 +1207,9 @@ public final class GoBackend implements Backend {
     // Live traffic notification: download/upload rates with arrows, updated every 2 seconds
     // while screen is on and a tunnel is up, pausing polling completely when screen is off.
     private void startTrafficNotification(final VpnService service, final Tunnel tunnel) {
-        stopTrafficNotification();
+        // Only the polling thread restarts; the foreground notification
+        // stays up and is replaced in place by the first traffic update.
+        stopTrafficPolling();
         final long sessionId = trafficSessionId.incrementAndGet();
         final Thread thread = new Thread(() -> {
             final PowerManager powerManager = context.getSystemService(PowerManager.class);
@@ -1306,7 +1355,8 @@ public final class GoBackend implements Backend {
         thread.start();
     }
 
-    private void stopTrafficNotification() {
+    /** Stops the traffic polling thread only; the notification is untouched. */
+    private void stopTrafficPolling() {
         trafficSessionId.incrementAndGet();
         final Thread thread = trafficThread;
         if (thread != null) {
@@ -1317,10 +1367,14 @@ public final class GoBackend implements Backend {
         synchronized (screenLock) {
             screenLock.notifyAll();
         }
+    }
+
+    /** Drops foreground state and removes the traffic/paused notification. */
+    private void removeForegroundNotification() {
         synchronized (notificationLock) {
             try {
                 if (vpnService.isDone())
-                    vpnService.get(0, TimeUnit.NANOSECONDS).cancelTrafficNotification();
+                    vpnService.get(0, TimeUnit.NANOSECONDS).removeForegroundNotification();
                 else {
                     final NotificationManager manager = context.getSystemService(NotificationManager.class);
                     if (manager != null)
@@ -1328,6 +1382,12 @@ public final class GoBackend implements Backend {
                 }
             } catch (final Exception ignored) { }
         }
+    }
+
+    /** Full disconnect: leave foreground, remove the notification, stop. */
+    private void stopForegroundNotificationAndService() {
+        removeForegroundNotification();
+        stopServiceIfRunning();
     }
 
     /**
@@ -1340,7 +1400,8 @@ public final class GoBackend implements Backend {
         Tunnel stoppedPausedTunnel = null;
         synchronized (stateLock) {
             stopStatusJob();
-            stopTrafficNotification();
+            stopTrafficPolling();
+            removeForegroundNotification();
             final Tunnel tunnel = currentTunnel;
             if (tunnel != null) {
                 bumpGeneration(tunnel.getName());
@@ -1494,6 +1555,15 @@ public final class GoBackend implements Backend {
         private static final String TRAFFIC_CHANNEL_ID = "traffic";
         private static final Object STATIC_NOTIFY_LOCK = new Object();
 
+        // Foreground state, guarded by foregroundLock. There is only ever
+        // one notification (TRAFFIC_NOTIFICATION_ID): connecting, traffic
+        // and paused variants replace each other in place.
+        private final Object foregroundLock = new Object();
+        private boolean foregroundStarted;
+        private boolean foregroundStartFailed;
+        @Nullable private Notification lastNotification;
+        @Nullable private String lastNotificationTunnelName;
+
         private void ensureNotificationChannel(final NotificationManager manager) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationChannel channel = manager.getNotificationChannel(TRAFFIC_CHANNEL_ID);
@@ -1519,6 +1589,170 @@ public final class GoBackend implements Backend {
             return true;
         }
 
+        /**
+         * Posts the single service notification, promoting the service to
+         * foreground with it when needed. {@code forceForeground} re-calls
+         * startForeground even if already foreground, which the system
+         * requires after every startForegroundService. Routine traffic
+         * updates of an already-foreground service go through notify().
+         * A startForeground failure is logged and reported to the app log
+         * through the delegate, never silently swallowed; the notification
+         * is still posted normally so its buttons keep working.
+         */
+        private boolean postNotification(final Notification notification,
+                                         final boolean forceForeground,
+                                         @Nullable final String tunnelName) {
+            synchronized (foregroundLock) {
+                lastNotification = notification;
+                lastNotificationTunnelName = tunnelName;
+                if (!forceForeground && (foregroundStarted || foregroundStartFailed)) {
+                    final NotificationManager manager = getSystemService(NotificationManager.class);
+                    if (manager == null)
+                        return false;
+                    ensureNotificationChannel(manager);
+                    manager.notify(TRAFFIC_NOTIFICATION_ID, notification);
+                    return true;
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        startForeground(TRAFFIC_NOTIFICATION_ID, notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                    } else {
+                        startForeground(TRAFFIC_NOTIFICATION_ID, notification);
+                    }
+                    foregroundStarted = true;
+                    foregroundStartFailed = false;
+                    return true;
+                } catch (final Exception e) {
+                    foregroundStarted = false;
+                    foregroundStartFailed = true;
+                    Log.e(TAG, "Failed to start foreground service", e);
+                    final TunnelControlDelegate delegate = controlDelegate;
+                    if (delegate != null) {
+                        try {
+                            delegate.onNotificationActionFailed(
+                                    tunnelName != null ? tunnelName : "", "foreground-service", e);
+                        } catch (final RuntimeException delegateError) {
+                            Log.e(TAG, "Failed to report foreground service error", delegateError);
+                        }
+                    }
+                    final NotificationManager manager = getSystemService(NotificationManager.class);
+                    if (manager == null)
+                        return false;
+                    ensureNotificationChannel(manager);
+                    manager.notify(TRAFFIC_NOTIFICATION_ID, notification);
+                    return true;
+                }
+            }
+        }
+
+        /** Leaves foreground state and removes the service notification. */
+        void removeForegroundNotification() {
+            synchronized (foregroundLock) {
+                if (foregroundStarted) {
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                    } catch (final RuntimeException e) {
+                        Log.e(TAG, "Failed to stop foreground service", e);
+                    }
+                }
+                foregroundStarted = false;
+                foregroundStartFailed = false;
+                lastNotification = null;
+                lastNotificationTunnelName = null;
+                final NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager != null)
+                    manager.cancel(TRAFFIC_NOTIFICATION_ID);
+            }
+        }
+
+        private Notification.Builder newNotificationBuilder(final String title) {
+            final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
+                    : new Notification.Builder(this);
+            builder.setSmallIcon(R.drawable.ic_stat_traffic)
+                    .setContentTitle(title)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setShowWhen(false)
+                    .setCategory(Notification.CATEGORY_SERVICE)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC);
+            final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                builder.setContentIntent(PendingIntent.getActivity(this, 0, launch,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+            }
+            return builder;
+        }
+
+        private String tunnelFlag(final String tunnelName) {
+            final TunnelControlDelegate flagDelegate = controlDelegate;
+            return flagDelegate != null ? flagDelegate.tunnelFlag(tunnelName) : "\uD83C\uDF10";
+        }
+
+        private void addPauseAndDisconnectActions(final Notification.Builder builder,
+                                                  @Nullable final String tunnelName) {
+            if (tunnelName != null) {
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_media_pause, getString(R.string.traffic_pause),
+                        actionIntent(ACTION_PAUSE, 1, tunnelName)).build());
+            }
+            builder.addAction(new Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
+                    actionIntent(ACTION_DISCONNECT, 2, tunnelName)).build());
+        }
+
+        /**
+         * Foreground "connecting" notification, posted as soon as a tunnel
+         * starts coming up (before DNS) and replaced by the traffic
+         * notification. A null name is the generic variant used when the
+         * system starts the service before a tunnel is known.
+         */
+        boolean showConnectingNotification(@Nullable final String tunnelName) {
+            final NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null)
+                return false;
+            ensureNotificationChannel(manager);
+            final String title = tunnelName != null
+                    ? tunnelFlag(tunnelName) + " " + tunnelName + " \u2022 "
+                            + getString(R.string.traffic_connecting)
+                    : getString(R.string.traffic_connecting);
+            final Notification.Builder builder = newNotificationBuilder(title);
+            addPauseAndDisconnectActions(builder, tunnelName);
+            return postNotification(builder.build(), true, tunnelName);
+        }
+
+        /**
+         * Makes sure the service is foreground right now, re-posting the
+         * current notification if there is one. Called first thing from
+         * onStartCommand so a startForegroundService start is always
+         * answered in time, whatever the intent turns out to be.
+         */
+        void ensureForegroundNotification() {
+            final Notification existing;
+            final String existingName;
+            synchronized (foregroundLock) {
+                existing = lastNotification;
+                existingName = lastNotificationTunnelName;
+            }
+            if (existing != null) {
+                postNotification(existing, true, existingName);
+                return;
+            }
+            final GoBackend backend = owner != null ? owner : activeInstance;
+            if (backend != null && backend.currentTunnel != null) {
+                showConnectingNotification(backend.currentTunnel.getName());
+                return;
+            }
+            final String pausedName = backend != null && backend.pausedTunnelName != null
+                    ? backend.pausedTunnelName : getPersistedPausedTunnelName(this);
+            if (pausedName != null)
+                showPausedNotification(pausedName, null, true);
+            else
+                showConnectingNotification(null);
+        }
+
         boolean showTrafficNotification(final long sessionId, final String tunnelName,
                                         final long rxRate, final long txRate,
                                         final long rxTotal, final long txTotal) {
@@ -1535,40 +1769,18 @@ public final class GoBackend implements Backend {
                 if (manager == null)
                     return false;
                 ensureNotificationChannel(manager);
+                // Updates are skipped while notifications are off (the
+                // foreground connecting notification and its buttons are
+                // already up); polling resumes posting once re-enabled.
                 if (!areTrafficNotificationsEnabled())
                     return false;
-                final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
-                PendingIntent contentIntent = null;
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                    contentIntent = PendingIntent.getActivity(this, 0, launch,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                }
-                final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                        ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
-                        : new Notification.Builder(this);
-                final TunnelControlDelegate flagDelegate = controlDelegate;
-                final String flag = flagDelegate != null
-                        ? flagDelegate.tunnelFlag(tunnelName) : "\uD83C\uDF10";
-                builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                        .setContentTitle(flag + " " + tunnelName + " \u2022 " + getString(R.string.traffic_connected))
-                        .setContentText("\u2193 " + formatTrafficRate(rxRate) + " (" + formatTrafficBytes(rxTotal)
-                                + ")   \u2191 " + formatTrafficRate(txRate) + " (" + formatTrafficBytes(txTotal) + ")")
-                        .setOngoing(true)
-                        .setOnlyAlertOnce(true)
-                        .setShowWhen(false)
-                        .setCategory(Notification.CATEGORY_SERVICE)
-                        .setVisibility(Notification.VISIBILITY_PUBLIC);
-                if (contentIntent != null)
-                    builder.setContentIntent(contentIntent);
-                builder.addAction(new Notification.Action.Builder(
-                        android.R.drawable.ic_media_pause, getString(R.string.traffic_pause),
-                        actionIntent(ACTION_PAUSE, 1, tunnelName)).build());
-                builder.addAction(new Notification.Action.Builder(
-                        android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
-                        actionIntent(ACTION_DISCONNECT, 2, tunnelName)).build());
-                manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
-                return true;
+                final Notification.Builder builder = newNotificationBuilder(
+                        tunnelFlag(tunnelName) + " " + tunnelName + " \u2022 "
+                                + getString(R.string.traffic_connected));
+                builder.setContentText("\u2193 " + formatTrafficRate(rxRate) + " (" + formatTrafficBytes(rxTotal)
+                        + ")   \u2191 " + formatTrafficRate(txRate) + " (" + formatTrafficBytes(txTotal) + ")");
+                addPauseAndDisconnectActions(builder, tunnelName);
+                return postNotification(builder.build(), false, tunnelName);
             }
         }
 
@@ -1579,16 +1791,30 @@ public final class GoBackend implements Backend {
         private static final String EXTRA_TUNNEL_NAME = "tunnel_name";
         private static final String EXTRA_GENERATION = "generation";
 
-        private PendingIntent actionIntent(final String action, final int requestCode, final String tunnelName) {
+        private PendingIntent actionIntent(final String action, final int requestCode,
+                                           @Nullable final String tunnelName) {
             final Intent intent = new Intent(this, VpnService.class).setAction(action);
             intent.putExtra(EXTRA_TUNNEL_NAME, tunnelName);
             final GoBackend backend = owner;
-            intent.putExtra(EXTRA_GENERATION, backend == null ? -1L : backend.generationFor(tunnelName));
+            intent.putExtra(EXTRA_GENERATION,
+                    backend == null || tunnelName == null ? -1L : backend.generationFor(tunnelName));
+            // Foreground-service pending intents so a tap can also start
+            // the service from the background; onStartCommand answers with
+            // startForeground immediately.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return PendingIntent.getForegroundService(this, requestCode, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
             return PendingIntent.getService(this, requestCode, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         }
 
         void showPausedNotification(final String tunnelName, @Nullable final String statusText) {
+            showPausedNotification(tunnelName, statusText, false);
+        }
+
+        void showPausedNotification(final String tunnelName, @Nullable final String statusText,
+                                    final boolean forceForeground) {
             final GoBackend backend = owner;
             final Object lock = backend != null ? backend.notificationLock : STATIC_NOTIFY_LOCK;
             synchronized (lock) {
@@ -1596,43 +1822,26 @@ public final class GoBackend implements Backend {
                 if (manager == null)
                     return;
                 ensureNotificationChannel(manager);
-                if (!areTrafficNotificationsEnabled())
-                    return;
-                final Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                        ? new Notification.Builder(this, TRAFFIC_CHANNEL_ID)
-                        : new Notification.Builder(this);
-                final TunnelControlDelegate flagDelegate = controlDelegate;
-                final String flag = flagDelegate != null
-                        ? flagDelegate.tunnelFlag(tunnelName) : "\uD83C\uDF10";
-                builder.setSmallIcon(R.drawable.ic_stat_traffic)
-                        .setContentTitle(flag + " " + tunnelName + " \u2022 " + getString(R.string.traffic_paused))
-                        .setOngoing(true)
-                        .setOnlyAlertOnce(true)
-                        .setShowWhen(false)
-                        .setCategory(Notification.CATEGORY_SERVICE)
-                        .setVisibility(Notification.VISIBILITY_PUBLIC);
+                // Posted (as the foreground notification) even if the user
+                // turned notifications off: a paused tunnel must keep the
+                // service foreground so it is not killed while paused.
+                final Notification.Builder builder = newNotificationBuilder(
+                        tunnelFlag(tunnelName) + " " + tunnelName + " \u2022 "
+                                + getString(R.string.traffic_paused));
                 if (statusText != null && !statusText.isEmpty())
                     builder.setContentText(statusText);
-                final Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                    builder.setContentIntent(PendingIntent.getActivity(this, 0, launch,
-                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
-                }
                 builder.addAction(new Notification.Action.Builder(
                         android.R.drawable.ic_media_play, getString(R.string.traffic_resume),
                         actionIntent(ACTION_RESUME, 3, tunnelName)).build());
                 builder.addAction(new Notification.Action.Builder(
                         android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.traffic_disconnect),
                         actionIntent(ACTION_DISCONNECT, 2, tunnelName)).build());
-                manager.notify(TRAFFIC_NOTIFICATION_ID, builder.build());
+                postNotification(builder.build(), forceForeground, tunnelName);
             }
         }
 
         void cancelTrafficNotification() {
-            final NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null)
-                manager.cancel(TRAFFIC_NOTIFICATION_ID);
+            removeForegroundNotification();
         }
 
         public Builder getBuilder() {
@@ -1673,15 +1882,21 @@ public final class GoBackend implements Backend {
         @Override
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
             vpnService.complete(this);
+            if (owner == null)
+                owner = activeInstance;
             final String action = intent == null ? null : intent.getAction();
             if (ACTION_SHOW_PAUSED.equals(action)) {
-                if (owner == null)
-                    owner = activeInstance;
                 final String pausedName = intent.getStringExtra(EXTRA_TUNNEL_NAME);
                 if (pausedName != null)
-                    showPausedNotification(pausedName, null);
+                    showPausedNotification(pausedName, null, true);
+                else
+                    ensureForegroundNotification();
                 return START_STICKY;
             }
+            // Answer every other start (tunnel up, notification action,
+            // always-on) with startForeground before any slow work, as
+            // startForegroundService requires.
+            ensureForegroundNotification();
             if (ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action) || ACTION_DISCONNECT.equals(action)) {
                 final String tunnelName = intent.getStringExtra(EXTRA_TUNNEL_NAME);
                 final long generation = intent.getLongExtra(EXTRA_GENERATION, -1L);
@@ -1707,7 +1922,7 @@ public final class GoBackend implements Backend {
                 if (alwaysOnCallback != null)
                     alwaysOnCallback.alwaysOnTriggered();
             }
-            return super.onStartCommand(intent, flags, startId);
+            return START_STICKY;
         }
 
         private void handleNotificationAction(final String action, @Nullable final String tunnelName,

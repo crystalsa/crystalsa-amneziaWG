@@ -30,6 +30,9 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public final class Peer {
+    /** Keepalive injected at tunnel-up time when the config sets none. */
+    private static final String DEFAULT_PERSISTENT_KEEPALIVE = "25";
+
     private final Set<InetNetwork> allowedIps;
     private final Optional<InetEndpoint> endpoint;
     private final Optional<String> persistentKeepalive;
@@ -198,7 +201,17 @@ public final class Peer {
         for (final InetNetwork allowedIp : allowedIps)
             sb.append("allowed_ip=").append(allowedIp).append('\n');
         endpoint.flatMap(InetEndpoint::getResolved).ifPresent(ep -> sb.append("endpoint=").append(ep).append('\n'));
-        persistentKeepalive.ifPresent(pk -> sb.append("persistent_keepalive_interval=").append(pk).append('\n'));
+        // This string is only built when bringing a tunnel up, never for
+        // storing or displaying the user's config. Inject a default
+        // keepalive there so NAT mappings survive idle periods; a value the
+        // user configured (single or range) is passed through unchanged.
+        // Absent, "0", and "0-0" all mean the user set no keepalive (the
+        // builder already normalizes empty/"0"/"off" to absent).
+        final String keepalive = persistentKeepalive.orElse(null);
+        sb.append("persistent_keepalive_interval=")
+                .append(keepalive == null || keepalive.equals("0") || keepalive.equals("0-0")
+                        ? DEFAULT_PERSISTENT_KEEPALIVE : keepalive)
+                .append('\n');
         preSharedKey.ifPresent(psk -> sb.append("preshared_key=").append(psk.toHex()).append('\n'));
         return sb.toString();
     }
